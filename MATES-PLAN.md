@@ -29,6 +29,43 @@ PDF as an embedded file (`<assembly>.mates.json`).
 5. Fusion 360 (Python add-in script, joints) and FreeCAD (macro, Assembly
    workbench joints) write the same JSON. Do not forget these two.
 
+## Done 2026-11-25 (David OK'd it, sent to the reactor builder)
+
+Mates list under the Model Tree, picked mate drawn, limit distance mates slide
+by right-drag or a slider. Tested on the reactor assembly.
+
+## Every mate, solved as SOLIDWORKS solves it (asked 2026-11-29)
+
+David: "add all missing mates; it should work in the viewer just as though it
+is in SOLIDWORKS". So the viewer gets a real assembly solver:
+
+1. Renderer: each mesh can be placed by a turn and a shift (`Look.places`),
+   not only shifted, so parts can rotate. Edges, picking and the section
+   follow it.
+2. Bodies: each top-level component moves as one rigid body (a rigid
+   sub-assembly as a whole). Ground: fixed components and the assembly's own
+   planes and origin.
+3. Solver (`view3d_ui/solver.rs`): 6 unknowns per body (small turn, shift),
+   damped Gauss-Newton on every mate's equations, the bodies not dragged held
+   near where they are, so only what the mates force to move moves. Limit
+   mates are inequalities (active only when crossed).
+4. Mates, by SOLIDWORKS' own type:
+   - Standard: Coincident, Concentric, Parallel, Perpendicular, Tangent,
+     Distance, Angle, Lock (every pair of point / line / plane / cylinder /
+     sphere / cone the exporter gives).
+   - Advanced: Limit distance, Limit angle, Width, Symmetric, Profile center,
+     Linear/linear coupler, Path (with the path sampled by the exporter).
+   - Mechanical: Hinge, Slot, Gear, Rack and pinion, Screw, Cam (cam face
+     sampled by the exporter), Universal joint.
+   The exporter writes what the geometry alone cannot say: gear ratio and
+   reverse, screw pitch, rack-and-pinion travel per turn, coupler ratio,
+   width/symmetric roles, slot shape, path and cam samples.
+5. Dragging, as in SOLIDWORKS: right-drag a part and the point pressed follows
+   the pointer across the view; the solver moves that part and every part its
+   mates carry with it, and stops at limits. A part with no mates moves
+   freely. Mates that can't all be met are reported, as SOLIDWORKS does.
+6. Tests: each mate type on small made-up assemblies; the reactor by picture.
+
 ## JSON (version 1)
 
 Lengths in mm, assembly coordinates, the same frame the PRC uses.
