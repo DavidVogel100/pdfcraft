@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Stroke, pos2};
-use pdfcraft_prc_render::Camera;
+use pdfcraft_prc_render::{Camera, Place};
 use serde::Deserialize;
 
 use super::measure::Units;
@@ -24,6 +24,17 @@ struct File {
     source: String,
     #[serde(default)]
     mates: Vec<Mate>,
+    #[serde(default)]
+    components: Vec<Component>,
+}
+
+/// A component as the exporter lists it: whether the CAD program fixed it in place.
+#[derive(Deserialize, Default, Clone, Debug)]
+struct Component {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    fixed: bool,
 }
 
 /// One mate as the exporter wrote it.
@@ -47,6 +58,9 @@ pub(crate) struct Mate {
     pub(crate) max: Option<f64>,
     #[serde(default)]
     pub(crate) entities: Vec<Entity>,
+    /// What the geometry alone can't say, by name: a gear's ratio, a screw's pitch, …
+    #[serde(default)]
+    pub(crate) params: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// What a mate holds on one side: a face, edge, axis or plane of a component.
@@ -77,6 +91,8 @@ pub(crate) struct Mates {
     pub(crate) nodes: Vec<Vec<Option<usize>>>,
     /// Components named by mates that the model tree has no part for.
     pub(crate) missing: Vec<String>,
+    /// The nodes of the components the CAD program fixed in place.
+    pub(crate) fixed: Vec<usize>,
 }
 
 impl Mates {
@@ -109,7 +125,8 @@ impl Mates {
                     .collect()
             })
             .collect();
-        Ok(Mates { file: file.to_owned(), source: f.source, mates, nodes, missing })
+        let fixed = f.components.iter().filter(|c| c.fixed).filter_map(|c| find(&paths, &c.name)).collect();
+        Ok(Mates { file: file.to_owned(), source: f.source, mates, nodes, missing, fixed })
     }
 
     /// The mates that hold `node` or a part under it, in file order.
@@ -144,7 +161,7 @@ fn node_paths(scene: &Scene) -> Vec<String> {
 }
 
 /// Whether a node's name is a component's: a name with an instance number, `Part-2`.
-fn is_component(name: &str) -> bool {
+pub(crate) fn is_component(name: &str) -> bool {
     name.rsplit_once('-').is_some_and(|(base, n)| !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -237,7 +254,7 @@ pub(crate) fn geometry(m: &Mate, units: Units) -> Vec<([f64; 3], [f64; 3], f64, 
 /// The mate picked in the Mates list: its axes drawn as lines through the model, its planes as
 /// squares, over the model shown in `r` by `camera` into a `size` picture. `reach` is how far the
 /// drawing runs (world units).
-pub(crate) fn paint(painter: &egui::Painter, r: Rect, size: [u32; 2], camera: &Camera, m: &Mate, units: Units, reach: f64) {
+pub(crate) fn paint(painter: &egui::Painter, r: Rect, size: [u32; 2], camera: &Camera, m: &Mate, units: Units, reach: f64, place: &dyn Fn(usize) -> Place) {
     let to_screen = |p: [f64; 3]| -> Option<Pos2> {
         let [x, y] = camera.project(p, size[0], size[1])?;
         let (w, h) = (f64::from(size[0].max(1)), f64::from(size[1].max(1)));
@@ -246,7 +263,9 @@ pub(crate) fn paint(painter: &egui::Painter, r: Rect, size: [u32; 2], camera: &C
     const INK: Color32 = Color32::from_rgb(0xE6, 0x5C, 0x00);
     let stroke = Stroke::new(2.0, INK);
     let thin = Stroke::new(1.0, INK);
-    for (p, d, radius, kind) in geometry(m, units) {
+    for (e, (p, d, radius, kind)) in geometry(m, units).into_iter().enumerate() {
+        let at = place(e);
+        let (p, d) = (at.apply(p), at.rotate(d));
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         if len < 1e-9 {
             if let Some(c) = to_screen(p) {
@@ -301,57 +320,6 @@ fn unit(a: [f64; 3]) -> [f64; 3] {
     a.map(|c| c / l)
 }
 
-/// A part sliding along a limit distance mate: which mate, the component that moves (the whole
-/// top-level component, a sub-assembly moving as one), the way it moves for the distance to grow
-/// (world, unit length), and the distance now, as modelled and its limits (mm).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Slide {
-    pub(crate) mate: usize,
-    pub(crate) mover: usize,
-    pub(crate) dir: [f64; 3],
-    pub(crate) at: f64,
-    pub(crate) start: f64,
-    pub(crate) lo: f64,
-    pub(crate) hi: f64,
-}
-
-impl Slide {
-    /// How mate `k` lets a part slide, when it is a limit distance mate between two faces: the
-    /// side holding `selected` moves (else the second side), the other stays.
-    pub(crate) fn of(all: &Mates, k: usize, scene: &Scene, selected: Option<usize>) -> Option<Slide> {
-        let m = all.mates.get(k)?;
-        if !m.kind.contains("LimitDistance") || m.suppressed {
-            return None;
-        }
-        let (value, lo, hi) = (m.value?, m.min?, m.max?);
-        let nodes = all.nodes.get(k)?;
-        let sides: Vec<(usize, &Entity)> = (0..m.entities.len()).filter_map(|e| Some((nodes.get(e).copied().flatten()?, m.entities.get(e)?))).collect();
-        let [a, b] = sides.as_slice() else { return None };
-        // The side the selected part belongs to moves.
-        let holds = |n: usize| selected.is_some_and(|s| scene.subtree(top_component(scene, n)).contains(&s) || scene.subtree(s).contains(&n));
-        let (moving, staying) = if holds(a.0) && !holds(b.0) { (a, b) } else { (b, a) };
-        let n = super::scene::normalize(staying.1.direction?)?;
-        let (p, q) = (moving.1.point?, staying.1.point?);
-        // The distance grows as the moving side goes away from the staying face along its normal.
-        let sign = if super::scene::dot(super::scene::sub(p, q), n) < 0.0 { -1.0 } else { 1.0 };
-        // SOLIDWORKS gives a limit as how far each end lies from the distance as modelled.
-        let (lo, hi) = (value + lo.min(hi), value + hi.max(lo));
-        Some(Slide { mate: k, mover: top_component(scene, moving.0), dir: n.map(|c| c * sign), at: value, start: value, lo, hi })
-    }
-
-    /// Where the moving part is drawn, from where the model places it (world units).
-    pub(crate) fn offset(&self, units: Units) -> [f64; 3] {
-        let k = (self.at - self.start) / units.mm_per_unit.max(1e-12);
-        self.dir.map(|c| c * k)
-    }
-
-    /// Slid by world vector `step` (only its share along the mate counts), within the limits.
-    pub(crate) fn slide_by(&mut self, step: [f64; 3], units: Units) {
-        let mm = super::scene::dot(step, self.dir) * units.mm_per_unit;
-        self.at = (self.at + mm).clamp(self.lo, self.hi);
-    }
-}
-
 /// The highest component above `node` (itself when it is one at the top): what moves as one.
 pub(crate) fn top_component(scene: &Scene, node: usize) -> usize {
     let mut top = node;
@@ -365,7 +333,8 @@ pub(crate) fn top_component(scene: &Scene, node: usize) -> usize {
     top
 }
 
-/// The mates of a model as kept with it: read again after every edit (attaching the file is one).
+/// The mates of a model as kept with it: read again after every edit (attaching the file is one),
+/// and the assembly solved from them, with where its parts have been moved to.
 #[derive(Default)]
 pub(crate) struct MateState {
     pub(crate) read_at: Option<u64>,
@@ -375,15 +344,18 @@ pub(crate) struct MateState {
     pub(crate) picked: Option<usize>,
     /// The Mates folder (all of them) is open.
     pub(crate) open: bool,
-    /// The picked mate lets a part slide: how, and whether a drag on the model is sliding it.
-    pub(crate) slide: Option<Slide>,
-    pub(crate) sliding: bool,
-    /// Where each mate's slide was left, so picking it again carries on from there.
-    pub(crate) left_at: std::collections::HashMap<usize, f64>,
+    /// The bodies and mates' equations, and where each body is (per body).
+    pub(crate) assembly: Option<Arc<super::solver::Assembly>>,
+    pub(crate) poses: Vec<Place>,
+    pub(crate) track: super::solver::Track,
+    /// A right-button drag moving a part: what it holds, and the depth of the point pressed.
+    pub(crate) drag: Option<(super::solver::Drag, f64)>,
+    /// A right-button drag began on a fixed part: it moves nothing.
+    pub(crate) stuck: bool,
 }
 
 impl MateState {
-    /// Reads the document's mates again when it changed since.
+    /// Reads the document's mates again when it changed since, and builds the assembly from them.
     pub(crate) fn refresh(&mut self, doc: &pdfcraft_engine::Document, scene: &Scene) {
         let generation = doc.edit_generation();
         if self.read_at == Some(generation) {
@@ -403,7 +375,44 @@ impl MateState {
         };
         let count = self.mates.as_ref().map_or(0, |m| m.mates.len());
         self.picked = self.picked.filter(|&k| k < count);
-        self.slide = self.slide.filter(|s| s.mate < count);
+        let all = self.mates.clone().unwrap_or_default();
+        let fixed = all.fixed.iter().copied().collect();
+        let built = super::solver::Assembly::build(scene, &all, &fixed, Units::of(scene));
+        // The same bodies as before (an edit that did not touch the mates): parts stay where
+        // they were moved to.
+        if self.assembly.as_ref().is_none_or(|a| a.bodies != built.bodies) {
+            self.poses = vec![Place::IDENTITY; built.bodies.len()];
+            self.track = super::solver::Track::default();
+        }
+        self.assembly = Some(Arc::new(built));
+    }
+
+    /// The assembly, built empty when the document has no mates (parts then move freely).
+    pub(crate) fn assembly_mut(&mut self, scene: &Scene) -> &mut super::solver::Assembly {
+        let a = self.assembly.get_or_insert_with(|| Arc::new(super::solver::Assembly::build(scene, &Mates::default(), &Default::default(), Units::of(scene))));
+        Arc::make_mut(a)
+    }
+
+    /// Where the parts are, for drawing: per top-level component moved, its place.
+    pub(crate) fn publish(&self, parts: &mut super::tree::Parts) {
+        parts.poses.clear();
+        if let Some(a) = &self.assembly {
+            for (b, p) in self.poses.iter().enumerate() {
+                if *p != Place::IDENTITY
+                    && let Some(&node) = a.bodies.get(b)
+                {
+                    parts.poses.insert(node, *p);
+                }
+            }
+        }
+        parts.changed();
+    }
+
+    /// Every part back where the model has it.
+    pub(crate) fn reset(&mut self, parts: &mut super::tree::Parts) {
+        self.poses.iter_mut().for_each(|p| *p = Place::IDENTITY);
+        self.track = super::solver::Track::default();
+        self.publish(parts);
     }
 }
 

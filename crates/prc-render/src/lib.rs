@@ -24,6 +24,6 @@ mod vec3;
 pub use assemble::{MAX_ASSEMBLED_TRIANGLES, MAX_ASSEMBLED_VERTICES, WorldMesh, assemble, place};
 pub use outline::outline_edges;
 pub use render::{
-    Bounds, Camera, Frame, HIGHLIGHT, Image, Lighting, Look, MAX_RENDER_PIXELS, MAX_RENDER_WORK, OUTLINE, Projection, RenderError, RenderOptions,
+    Bounds, Camera, Frame, HIGHLIGHT, Image, Lighting, Look, MAX_RENDER_PIXELS, MAX_RENDER_WORK, OUTLINE, Place, Projection, RenderError, RenderOptions,
     Section, ViewLens, ViewSide, render, render_look,
 };

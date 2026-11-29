@@ -245,6 +245,12 @@ pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+/// The length of `a`.
+#[cfg(test)]
+pub(crate) fn norm_of(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}
+
 pub(crate) fn normalize(a: [f64; 3]) -> Option<[f64; 3]> {
     let len = dot(a, a).sqrt();
     (len.is_finite() && len > 0.0).then(|| scale(a, 1.0 / len))

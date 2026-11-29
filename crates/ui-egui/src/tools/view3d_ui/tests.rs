@@ -1062,52 +1062,65 @@ fn view3d_mates() {
     }
     h.run_steps(30);
     h.render().unwrap().save(out.join("mates-picked.png")).unwrap();
-    // A limit distance mate, when the assembly has one: its moving part slid to each limit.
+    // Every mate the assembly has, met as modelled; which the solver doesn't model yet.
+    {
+        let m = h.state().views[0].view3d.models.get(&(0, 0)).unwrap();
+        let a = m.mates.assembly.clone().expect("the assembly was built");
+        let all = m.mates.mates.clone().unwrap();
+        let unsupported: Vec<&str> = a.unsupported.iter().map(|&k| all.mates[k].name.as_str()).collect();
+        eprintln!("{} bodies; not modelled: {unsupported:?}", a.bodies.len());
+        let unmet: Vec<&str> = a.unmet(&m.mates.poses, &m.mates.track).iter().map(|&k| all.mates[k].name.as_str()).collect();
+        assert!(unmet.is_empty(), "met as modelled: {unmet:?}");
+    }
+    // A limit distance mate, when the assembly has one: its slider to each limit moves the parts.
     let limit = {
-        let v = &mut h.state_mut().views[0];
-        let m = v.view3d.models.get_mut(&(0, 0)).unwrap();
-        let super::Load::Ready(scene) = &m.load else { panic!() };
-        let scene = std::sync::Arc::clone(scene);
+        let m = h.state_mut().views[0].view3d.models.get_mut(&(0, 0)).unwrap();
         let all = m.mates.mates.clone().unwrap();
         all.mates.iter().position(|x| x.kind.contains("LimitDistance")).map(|k| {
-            let side = all.nodes[k].iter().flatten().copied().last().unwrap();
-            m.parts.select(&scene, Some(side));
             m.mates.picked = Some(k);
-            let slide = super::mates::Slide::of(&all, k, &scene, Some(side)).expect("a limit mate slides");
-            eprintln!("slide {slide:?} mover {:?}", scene.nodes[slide.mover].name);
-            m.mates.slide = Some(slide);
-            (scene, slide)
+            m.parts.also = all.joined(k).into_iter().collect();
+            m.parts.changed();
+            k
         })
     };
-    if let Some((scene, slide)) = limit {
-        let units = super::measure::Units::of(&scene);
-        for (at, file) in [(slide.hi, "slid-out.png"), (slide.lo, "slid-in.png")] {
+    if let Some(k) = limit {
+        let (lo, hi) = {
+            let m = h.state().views[0].view3d.models.get(&(0, 0)).unwrap();
+            m.mates.assembly.as_ref().unwrap().limits(k).unwrap()
+        };
+        for (at, file) in [(hi, "slid-out.png"), (lo, "slid-in.png")] {
             {
                 let m = h.state_mut().views[0].view3d.models.get_mut(&(0, 0)).unwrap();
-                let mut s = slide;
-                s.at = at;
-                super::tree::set_slide(&scene, &mut m.parts, &mut m.mates, s, units);
+                let a = m.mates.assembly.clone().unwrap();
+                let mut poses = std::mem::take(&mut m.mates.poses);
+                a.solve(&mut poses, None, Some((k, at)), &mut m.mates.track);
+                m.mates.poses = poses;
+                let now = a.value(k, &m.mates.poses).unwrap();
+                eprintln!("limit to {at:.3}: now {now:.3}, unmet {:?}", a.unmet(&m.mates.poses, &m.mates.track));
+                assert!((now - at).abs() < 1e-3);
+                let parts = &mut m.parts;
+                m.mates.publish(parts);
             }
             h.run_steps(30);
             h.render().unwrap().save(out.join(file)).unwrap();
         }
-        // A right-button drag on the part, with no mate picked, slides it along its mate.
-        {
+        // Back, then a right-button drag on the limit mate's moving part: it moves, as far as its
+        // mates allow, and every mate stays met.
+        let (mover, before) = {
             let m = h.state_mut().views[0].view3d.models.get_mut(&(0, 0)).unwrap();
-            let mut s = slide;
-            s.at = s.start;
-            super::tree::set_slide(&scene, &mut m.parts, &mut m.mates, s, units);
-            m.mates.picked = None;
-            m.mates.slide = None;
-            m.parts.selected = None;
-            m.parts.also.clear();
-            m.parts.changed();
-        }
+            let parts = &mut m.parts;
+            m.mates.reset(parts);
+            let all = m.mates.mates.clone().unwrap();
+            let side = all.nodes[k].iter().flatten().copied().last().unwrap();
+            let a = m.mates.assembly.clone().unwrap();
+            (side, a.value(k, &m.mates.poses).unwrap())
+        };
         h.run_steps(30);
         let at = {
             let m = h.state().views[0].view3d.models.get(&(0, 0)).unwrap();
+            let super::Load::Ready(scene) = &m.load else { panic!() };
             let (f, r) = (m.frame.as_ref().unwrap(), m.screen.unwrap());
-            let under = scene.subtree(slide.mover);
+            let under = scene.subtree(super::mates::top_component(scene, mover));
             let (w, hgt) = (f.image.width, f.image.height);
             let mut hits = Vec::new();
             for y in (0..hgt).step_by(2) {
@@ -1120,30 +1133,26 @@ fn view3d_mates() {
             let (x, y) = hits[hits.len() / 2];
             egui::pos2(r.left() + x as f32 / w as f32 * r.width(), r.top() + y as f32 / hgt as f32 * r.height())
         };
-        let before = h.state().views[0].view3d.camera(0, 0);
+        let camera = h.state().views[0].view3d.camera(0, 0);
         h.event(egui::Event::PointerMoved(at));
         h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE });
         h.run_steps(1);
-        for k in 1..=8 {
-            h.event(egui::Event::PointerMoved(at + egui::vec2(0.0, -60.0) * (k as f32 / 8.0)));
+        for step in 1..=8 {
+            h.event(egui::Event::PointerMoved(at + egui::vec2(0.0, -60.0) * (step as f32 / 8.0)));
             h.run_steps(1);
         }
         h.event(egui::Event::PointerButton { pos: at + egui::vec2(0.0, -60.0), button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE });
         h.run_steps(30);
-        {
-            let m = h.state().views[0].view3d.models.get(&(0, 0)).unwrap();
-            let now = m.mates.left_at.get(&slide.mate).copied();
-            eprintln!("right-drag: slide now {now:?} (was {}), view kept {}", slide.start, before == h.state().views[0].view3d.camera(0, 0));
-            assert!(now.is_some_and(|v| (v - slide.start).abs() > 1.0), "the right-drag slid the part");
-            assert_eq!(before, h.state().views[0].view3d.camera(0, 0), "the view stays put");
-        }
+        let m = h.state().views[0].view3d.models.get(&(0, 0)).unwrap();
+        let a = m.mates.assembly.clone().unwrap();
+        let now = a.value(k, &m.mates.poses).unwrap();
+        let all = m.mates.mates.clone().unwrap();
+        let unmet: Vec<&str> = a.unmet(&m.mates.poses, &m.mates.track).iter().map(|&k| all.mates[k].name.as_str()).collect();
+        eprintln!("right-drag: limit mate {before:.3} -> {now:.3}, moved {} parts, unmet {unmet:?}", m.parts.poses.len());
+        assert!((now - before).abs() > 0.1, "the right-drag moved the part");
+        assert!(unmet.is_empty(), "every mate still met: {unmet:?}");
+        assert_eq!(camera, h.state().views[0].view3d.camera(0, 0), "the view stays put");
         h.render().unwrap().save(out.join("right-dragged.png")).unwrap();
-        // Sliding by hand stops at the limits.
-        let mut s = slide;
-        s.slide_by(slide.dir.map(|c| c * 1e6), units);
-        assert!((s.at - slide.hi).abs() < 1e-9);
-        s.slide_by(slide.dir.map(|c| c * -1e6), units);
-        assert!((s.at - slide.lo).abs() < 1e-9);
     }
     let id = h.state().views[0].id;
     let saved = h.state().session.save_bytes(id).unwrap();

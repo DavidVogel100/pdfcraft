@@ -24,6 +24,7 @@ mod mates;
 mod measure;
 mod scene;
 mod sheet;
+mod solver;
 mod standard;
 #[cfg(test)]
 mod tests;
@@ -322,17 +323,14 @@ pub(crate) fn hit(xf: &PageXform, info: &DocInfo, page: usize, tool: QuickTool, 
         if whole { xf.rect } else { xf.user_rect(info, page, m.rect) }
     };
     let m = info.annots_3d.iter().rev().find(|m| m.page == page && area(m).contains(p) && view.ready(page, m.index))?;
-    let sliding = view.models.get(&(page, m.index)).is_some_and(|shown| shown.mates.slide.is_some());
-    let tip = if sliding {
-        tl!("Drag the part the picked mate holds to slide it · Right-drag a part to slide it along its mate · Wheel to zoom")
-    } else if view.explode.move_parts {
+    let tip = if view.explode.move_parts {
         tl!("Drag a part to move it · Shift+drag to move the view · Wheel to zoom")
     } else if view.noting {
         tl!("Click the part for a note pointing at it, or beside it for a note on the sheet")
     } else if view.measuring {
         tl!("Click a face to measure it, then another to measure between them")
     } else {
-        tl!("Drag to turn · Shift+drag to move · Right-drag a part to slide it along its mate · Wheel to zoom · Double-click to reset")
+        tl!("Drag to turn · Shift+drag to move the view · Right-drag a part to move it as its mates allow · Wheel to zoom · Double-click to reset")
     };
     // Measuring wants a precise point: a thin crosshair, not a hand; a label or a dimension's
     // text can be moved.
@@ -361,39 +359,51 @@ fn node_at(m: &Model, p: Pos2) -> Option<usize> {
     scene.mesh_nodes.get(mesh).copied().flatten()
 }
 
-/// The sliding part moved by a drag of `d` (screen points): the world move the drag makes across
-/// the view at the part's depth, of which only the share along the mate counts.
-fn slide_step(m: &mut Model, d: egui::Vec2) {
-    let (Some(r), Some((drawn_with, size, _)), Load::Ready(scene), Some(mut slide)) = (m.screen, m.drawn, &m.load, m.mates.slide) else { return };
-    let centre = scene.centres.get(slide.mover).copied().flatten().unwrap_or(drawn_with.target);
-    let forward = scene::normalize(scene::sub(drawn_with.target, drawn_with.eye)).unwrap_or([0.0, 0.0, -1.0]);
-    let depth = scene::dot(scene::sub(centre, drawn_with.eye), forward);
-    let px = f64::from(size[0]) / f64::from(r.width().max(1.0));
-    let (cx, cy) = (f64::from(size[0]) / 2.0, f64::from(size[1]) / 2.0);
-    let at = |x: f64, y: f64| drawn_with.unproject(x, y, size[0], size[1], depth);
-    if let (Some(a), Some(b)) = (at(cx, cy), at(cx + f64::from(d.x) * px, cy + f64::from(d.y) * px)) {
-        let units = measure::Units::of(scene);
-        slide.slide_by(scene::sub(b, a), units);
-        tree::set_slide(scene, &mut m.parts, &mut m.mates, slide, units);
+/// The part pressed at screen point `p` taken for a right-button drag: its body (added as a
+/// free one when no mate holds it) and the point pressed, kept on it. `None` when nothing is
+/// there; the drag is stuck (moves nothing) when the part is fixed.
+fn start_part_drag(m: &mut Model, p: Pos2) {
+    m.mates.drag = None;
+    m.mates.stuck = false;
+    let Some(node) = node_at(m, p) else { return };
+    let (Some(r), Some(f), Some((seen, size, _))) = (m.screen, m.frame.as_ref(), m.drawn) else { return };
+    let Load::Ready(scene) = &m.load else { return };
+    let scene = Arc::clone(scene);
+    let x = (p.x - r.left()) / r.width().max(1.0) * f.image.width as f32;
+    let y = (p.y - r.top()) / r.height().max(1.0) * f.image.height as f32;
+    // Inside the picture, so the casts are exact.
+    let Some(world) = (x >= 0.0 && y >= 0.0).then(|| f.point_at(x as u32, y as u32, &seen)).flatten() else { return };
+    let a = m.mates.assembly_mut(&scene);
+    let body = a.body_of(&scene, node).unwrap_or_else(|| a.free_body(&scene, node));
+    if a.is_fixed(body) {
+        m.mates.stuck = true;
+        return;
     }
+    let count = a.bodies.len();
+    m.mates.poses.resize(count, pdfcraft_prc_render::Place::IDENTITY);
+    let place = m.mates.poses[body];
+    // The point pressed, as the model has it: the place undone.
+    let rel = scene::sub(world, place.shift);
+    let local = [0, 1, 2].map(|k| place.turn[0][k] * rel[0] + place.turn[1][k] * rel[1] + place.turn[2][k] * rel[2]);
+    let forward = scene::normalize(scene::sub(seen.target, seen.eye)).unwrap_or([0.0, 0.0, -1.0]);
+    let depth = scene::dot(scene::sub(world, seen.eye), forward);
+    let _ = size;
+    m.mates.drag = Some((solver::Drag { body, local, target: world, view: forward }, depth));
 }
 
-/// The slide of the part pressed at `p`, as a right-button drag on it starts: a limit distance
-/// mate that moves the component holding it, picked in the Mates list. Whether there is one.
-fn start_part_slide(m: &mut Model, p: Pos2) -> bool {
-    let (Some(node), Some(all)) = (node_at(m, p), m.mates.mates.clone()) else { return false };
-    let Load::Ready(scene) = &m.load else { return false };
-    let top = mates::top_component(scene, node);
-    let found = all.of_node(scene, top).into_iter().find_map(|k| mates::Slide::of(&all, k, scene, Some(node)).filter(|s| s.mover == top));
-    let Some(mut slide) = found else { return false };
-    if let Some(&at) = m.mates.left_at.get(&slide.mate) {
-        slide.at = at.clamp(slide.lo, slide.hi);
-    }
-    m.mates.picked = Some(slide.mate);
-    m.mates.slide = Some(slide);
-    m.parts.also = all.joined(slide.mate).into_iter().collect();
-    m.parts.changed();
-    true
+/// The dragged part's point follows the pointer at `p` (screen): the mates solved for it.
+fn part_drag_step(m: &mut Model, p: Pos2) {
+    let (Some((mut drag, depth)), Some(r), Some((seen, size, _))) = (m.mates.drag, m.screen, m.drawn) else { return };
+    let x = f64::from((p.x - r.left()) / r.width().max(1.0)) * f64::from(size[0]);
+    let y = f64::from((p.y - r.top()) / r.height().max(1.0)) * f64::from(size[1]);
+    let Some(target) = seen.unproject(x, y, size[0], size[1], depth) else { return };
+    drag.target = target;
+    m.mates.drag = Some((drag, depth));
+    let Some(a) = m.mates.assembly.clone() else { return };
+    let mut poses = std::mem::take(&mut m.mates.poses);
+    a.solve(&mut poses, Some(&drag), None, &mut m.mates.track);
+    m.mates.poses = poses;
+    m.mates.publish(&mut m.parts);
 }
 
 /// Right-button drags on a model, which the pages' router (it holds primary presses only) never
@@ -417,21 +427,26 @@ pub(crate) fn secondary_input(ui: &egui::Ui, resp: &egui::Response, page: usize,
         if let (Some(key), Some(o)) = (key, origin)
             && let Some(m) = view.models.get_mut(&key)
         {
-            m.mates.sliding = start_part_slide(m, o);
+            start_part_drag(m, o);
             view.right_drag = Some(key);
         }
     }
     let Some(key) = view.right_drag.filter(|k| k.0 == page) else { return false };
     let Some(m) = view.models.get_mut(&key) else { return false };
     let d = resp.drag_delta();
-    if m.mates.sliding {
-        slide_step(m, d);
+    if m.mates.drag.is_some() {
+        if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+            part_drag_step(m, p);
+        }
+    } else if m.mates.stuck {
+        // A fixed part: nothing moves, as SOLIDWORKS won't move it.
     } else if let Some(camera) = m.camera.as_mut() {
         let height = f64::from(m.area.or(m.screen).map_or(400.0, |r| r.height()));
         scene::pan(camera, f64::from(d.x), f64::from(d.y), height);
     }
     if !resp.dragged_by(Secondary) || resp.drag_stopped() {
-        m.mates.sliding = false;
+        m.mates.drag = None;
+        m.mates.stuck = false;
         view.right_drag = None;
     }
     m.moving_until = ui.input(|i| i.time) + SETTLE;
@@ -470,25 +485,6 @@ pub(crate) fn page_input(
         crate::page_pointer::Edge::Release(_) => None,
     }) {
         m.press_at = Some(at);
-    }
-    // A limit mate picked in the Mates list: a left-button drag that starts on the part it lets
-    // slide slides that part along the mate, within its limits (a right-button drag on a part does
-    // without picking: [`secondary_input`]).
-    if ptr.drag_started {
-        m.mates.sliding = false;
-        if let (Some(slide), Some(node)) = (m.mates.slide, m.press_at.or(ptr.origin).and_then(|p| node_at(m, p))) {
-            m.mates.sliding = matches!(&m.load, Load::Ready(scene) if scene.subtree(slide.mover).contains(&node));
-        }
-    }
-    if m.mates.sliding {
-        slide_step(m, resp.drag_delta());
-        if !resp.dragged() || resp.drag_stopped() {
-            m.mates.sliding = false;
-        }
-        m.moving_until = now + SETTLE;
-        cursor.claim(Layer::Drag, egui::CursorIcon::Move);
-        ui.ctx().request_repaint();
-        return true;
     }
     // Taken apart, with moving parts on: a drag on a part moves it across the view.
     if apart && view.explode.move_parts && ptr.drag_started {
@@ -1059,7 +1055,9 @@ fn paint_overlays(painter: &egui::Painter, r: Rect, m: &mut Model, scene: &Scene
             && let Some(mate) = all.mates.get(k)
         {
             let reach = scene.bounds.map_or(1.0, |b| (0..3).map(|a| b.max[a] - b.min[a]).fold(0.0, f64::max));
-            mates::paint(painter, r, drawn_size, &drawn_with, mate, units, reach);
+            let nodes = all.nodes.get(k).cloned().unwrap_or_default();
+            let place = |e: usize| nodes.get(e).copied().flatten().map_or(pdfcraft_prc_render::Place::IDENTITY, |n| tree::place_of_node(scene, &m.parts, n));
+            mates::paint(painter, r, drawn_size, &drawn_with, mate, units, reach, &place);
         }
     }
 }

@@ -137,6 +137,32 @@ function Read-Mate($feat) {
     $a = Try-X $m 'Alignment'
     if ($null -ne $a) { $align = if ($aligns.ContainsKey([int]$a)) { $aligns[[int]$a] } else { "$a" } }
 
+    # What the geometry alone can't say (a gear's ratio, a screw's pitch, ...), from the mate and
+    # its feature definition, under the names the viewer reads. Lengths in mm.
+    $params = [ordered]@{}
+    if ($typeName -match 'Gear|RackPinion|Screw|LinearCoupler|Hinge|Slot|Cam|Path|UniversalJoint|Symmetric|Width|ProfileCenter') {
+        $def = Try-X $feat 'GetDefinition'
+        $wanted = @(
+            @('GearRatioNumerator', 'ratio_numerator', 1.0), @('GearRatioDenominator', 'ratio_denominator', 1.0),
+            @('RatioNumerator', 'ratio_numerator', 1.0), @('RatioDenominator', 'ratio_denominator', 1.0),
+            @('Ratio', 'ratio', 1.0), @('Reverse', 'reverse', $null), @('Flipped', 'reverse', $null),
+            @('DistancePerRevolution', 'distance_per_revolution', 1000.0), @('Distance', 'distance_per_revolution', 1000.0),
+            @('RevolutionsPerDistance', 'revolutions_per_distance', 0.001), @('Revolutions', 'revolutions_per_distance', 0.001),
+            @('PinionPitchDiameter', 'pitch_diameter', 1000.0), @('PitchDiameter', 'pitch_diameter', 1000.0),
+            @('LockRotation', 'lock_rotation', $null), @('Constraint', 'constraint', 1.0))
+        foreach ($src in @($m, $def)) {
+            if ($null -eq $src) { continue }
+            foreach ($w in $wanted) {
+                if ($params.Contains($w[1])) { continue }
+                $v = Try-X $src $w[0]
+                if ($null -eq $v) { continue }
+                if ($v -is [bool]) { $params[$w[1]] = $v }
+                elseif ($null -ne $w[2]) { try { $params[$w[1]] = [math]::Round([double]$v * $w[2], 9) } catch { } }
+                else { $params[$w[1]] = [bool]$v }
+            }
+        }
+    }
+
     [ordered]@{
         name       = (X $feat 'Name')
         type       = $typeName
@@ -146,6 +172,7 @@ function Read-Mate($feat) {
         value      = $value
         min        = $min
         max        = $max
+        params     = $params
         entities   = $entities
     }
 }

@@ -35,8 +35,9 @@ pub(crate) struct Parts {
     pub(crate) moved: std::collections::HashMap<usize, [f64; 3]>,
     /// Parts highlighted with the selection: those a mate picked in the Mates list joins.
     pub(crate) also: HashSet<usize>,
-    /// Parts slid along their mates: how far, in the world. They stay there with explode off.
-    pub(crate) mated: std::collections::HashMap<usize, [f64; 3]>,
+    /// Parts the mates moved (a drag solved by the assembly's mates): where each top-level
+    /// component now is, turned and shifted from where the model has it.
+    pub(crate) poses: std::collections::HashMap<usize, pdfcraft_prc_render::Place>,
 }
 
 impl Parts {
@@ -101,30 +102,12 @@ impl ExplodeState {
 /// How far each part is from its place: out from the middle of what is shown, by `amount`
 /// (at 1, twice as far again as it is from the middle), plus any move by hand.
 pub(crate) fn part_offsets(scene: &Scene, parts: &Parts, explode: &ExplodeState) -> Option<Vec<[f64; 3]>> {
-    let slid = parts.mated.values().any(|v| v.iter().any(|c| *c != 0.0));
-    if !explode.on && !slid {
+    if !explode.on {
         return None;
     }
     // The middle of what is shown: the part isolated, else the whole model.
-    let root_centre = parts.isolated.and_then(|i| scene.centres.get(i).copied().flatten()).or_else(|| scene.bounds.map(|b| b.centre())).unwrap_or([0.0; 3]);
-    let k = if explode.on { 2.0 * f64::from(explode.amount.clamp(0.0, 1.0)) } else { 0.0 };
-    // A slide moves a component and everything under it.
-    let along_mates = |node: usize| {
-        let mut total = [0.0; 3];
-        let mut at = Some(node);
-        let mut steps = 0;
-        while let Some(n) = at {
-            if let Some(v) = parts.mated.get(&n) {
-                total = [0, 1, 2].map(|a| total[a] + v[a]);
-            }
-            at = scene.nodes.get(n).and_then(|x| x.parent).filter(|&p| p < n);
-            steps += 1;
-            if steps > MAX_DEPTH * 4 {
-                break;
-            }
-        }
-        total
-    };
+    let root_centre = parts.isolated.and_then(|i| scene.centres.get(i).copied().flatten()).or_else(|| scene.bounds.map(|b| b.centre()))?;
+    let k = 2.0 * f64::from(explode.amount.clamp(0.0, 1.0));
     Some(
         scene
             .mesh_nodes
@@ -132,9 +115,8 @@ pub(crate) fn part_offsets(scene: &Scene, parts: &Parts, explode: &ExplodeState)
             .map(|&node| {
                 let Some(node) = node else { return [0.0; 3] };
                 let centre = scene.centres.get(node).copied().flatten().unwrap_or(root_centre);
-                let by_hand = if explode.on { parts.moved.get(&node).copied().unwrap_or([0.0; 3]) } else { [0.0; 3] };
-                let slid = along_mates(node);
-                [0, 1, 2].map(|a| (centre[a] - root_centre[a]) * k + by_hand[a] + slid[a])
+                let by_hand = parts.moved.get(&node).copied().unwrap_or([0.0; 3]);
+                [0, 1, 2].map(|a| (centre[a] - root_centre[a]) * k + by_hand[a])
             })
             .collect(),
     )
@@ -259,7 +241,38 @@ pub(crate) fn look_of(scene: &Scene, parts: &Parts, section: Option<Section>, ex
         section,
         outlines: Some(std::sync::Arc::clone(&scene.outlines)),
         offsets: part_offsets(scene, parts, explode).map(std::sync::Arc::from),
+        places: part_places(scene, parts),
     }
+}
+
+/// Per mesh, where the mates have moved its part: the place of the nearest node above it (or
+/// itself) that has one. `None` when nothing has moved.
+pub(crate) fn part_places(scene: &Scene, parts: &Parts) -> Option<std::sync::Arc<[pdfcraft_prc_render::Place]>> {
+    if parts.poses.is_empty() {
+        return None;
+    }
+    let mut of_node: Vec<Option<pdfcraft_prc_render::Place>> = vec![None; scene.nodes.len()];
+    for (i, node) in scene.nodes.iter().enumerate() {
+        of_node[i] = parts.poses.get(&i).copied().or_else(|| node.parent.filter(|&p| p < i).and_then(|p| of_node[p]));
+    }
+    Some(scene.mesh_nodes.iter().map(|&n| n.and_then(|k| of_node.get(k).copied().flatten()).unwrap_or(pdfcraft_prc_render::Place::IDENTITY)).collect())
+}
+
+/// Where `node`'s part has been moved by the mates: its own place or the nearest one above it.
+pub(crate) fn place_of_node(scene: &Scene, parts: &Parts, node: usize) -> pdfcraft_prc_render::Place {
+    let mut at = Some(node);
+    let mut steps = 0;
+    while let Some(n) = at {
+        if let Some(p) = parts.poses.get(&n) {
+            return *p;
+        }
+        at = scene.nodes.get(n).and_then(|x| x.parent).filter(|&p| p < n);
+        steps += 1;
+        if steps > MAX_DEPTH * 4 {
+            break;
+        }
+    }
+    pdfcraft_prc_render::Place::IDENTITY
 }
 
 /// A node's name as SOLIDWORKS shows it: its instance number `-1` written `<1>`.
@@ -643,7 +656,6 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
     // A mate picked that the list no longer shows lets go of its parts.
     if state.picked.is_some_and(|k| !list.contains(&k)) {
         state.picked = None;
-        state.slide = None;
         parts.also.clear();
         parts.changed();
     }
@@ -663,6 +675,21 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
     }
     if !state.open {
         return;
+    }
+    if !parts.poses.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            if ui.button(tl!("Back to as modelled")).on_hover_text(tl!("Every part back where the assembly has it")).clicked() {
+                state.reset(parts);
+            }
+        });
+    }
+    if let Some(a) = state.assembly.clone() {
+        let unmet = a.unmet(&state.poses, &state.track);
+        if !unmet.is_empty() {
+            let names: Vec<&str> = unmet.iter().filter_map(|&k| all.mates.get(k)).map(|m| m.name.as_str()).collect();
+            ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Mates that can't all be met: {names}"), &[("names", &names.join(", "))])).color(Color32::from_rgb(0xC0, 0x2B, 0x2B)));
+        }
     }
     if list.is_empty() {
         ui.label(egui::RichText::new(tl!("No mates hold this part.")).color(t.text_muted));
@@ -693,28 +720,22 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
         if mate.suppressed {
             tip.push_str(&format!("\n{}", tl!("Suppressed")));
         }
-        if mates::Slide::of(&all, k, scene, parts.selected).is_some() {
-            tip.push_str(&format!("\n{}", tl!("Pick it, then drag the part on the model to slide it within its limits")));
+        let modelled = state.assembly.as_ref().is_some_and(|a| a.unsupported.contains(&k));
+        if modelled {
+            tip.push_str(&format!("\n{}", tl!("Not moved by the viewer yet: the parts it joins are held by their other mates")));
         }
         if resp.on_hover_text(tip).clicked() {
             if picked {
                 state.picked = None;
-                state.slide = None;
                 parts.also.clear();
             } else {
                 state.picked = Some(k);
                 parts.also = all.joined(k).into_iter().collect();
-                state.slide = mates::Slide::of(&all, k, scene, parts.selected).map(|mut s| {
-                    if let Some(&at) = state.left_at.get(&k) {
-                        s.at = at.clamp(s.lo, s.hi);
-                    }
-                    s
-                });
             }
             parts.changed();
         }
         if picked {
-            slide_row(ui, t, scene, parts, state, units);
+            value_row(ui, t, parts, state, k, units);
         }
     }
     if !all.missing.is_empty() {
@@ -723,44 +744,36 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
     }
 }
 
-/// Under a picked limit mate: how far apart its faces are now, a slider between its limits, and
-/// a way back to where the model has it.
-fn slide_row(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, state: &mut super::mates::MateState, units: super::measure::Units) {
-    let Some(mut slide) = state.slide else { return };
-    let mover = scene.nodes.get(slide.mover).map(|n| display_name(&n.name)).unwrap_or_default();
-    let length = |mm: f64| units.length(mm / units.mm_per_unit.max(1e-12));
-    ui.horizontal(|ui| {
-        ui.add_space(42.0);
-        ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Slide {part}"), &[("part", &mover)])).color(t.text_muted).font(theme::regular(12.0)));
-    });
-    let before = slide.at;
-    ui.horizontal(|ui| {
-        ui.add_space(42.0);
-        let lo = slide.lo;
-        let hi = slide.hi;
-        ui.add(egui::Slider::new(&mut slide.at, lo..=hi).show_value(false))
-            .on_hover_text(tl!("Drag to slide the part between the mate's limits; dragging the part on the model works too"));
-        if ui.button(tl!("As modelled")).on_hover_text(tl!("Back to where the assembly has it")).clicked() {
-            slide.at = slide.start;
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.add_space(42.0);
-        let text = crate::i18n::fmt(tl!("{now}   (limits {lo} to {hi})"), &[("now", &length(slide.at)), ("lo", &length(slide.lo)), ("hi", &length(slide.hi))]);
-        ui.label(egui::RichText::new(text).color(t.accent_text).font(theme::regular(12.0)));
-    });
-    if slide.at != before {
-        set_slide(scene, parts, state, slide, units);
+/// Under a picked distance or angle mate: its value now, and for a limit mate a slider between
+/// its limits that moves the parts, solved as a drag would.
+fn value_row(ui: &mut egui::Ui, t: &Tokens, parts: &mut Parts, state: &mut super::mates::MateState, k: usize, units: super::measure::Units) {
+    let Some(a) = state.assembly.clone() else { return };
+    let Some(now) = a.value(k, &state.poses) else { return };
+    let angle = state.mates.as_ref().and_then(|m| m.mates.get(k)).is_some_and(|m| m.kind.contains("Angle"));
+    let say = |v: f64| if angle { format!("{v:.2}°") } else { units.length(v) };
+    let mut v = now;
+    if let Some((lo, hi)) = a.limits(k) {
+        ui.horizontal(|ui| {
+            ui.add_space(42.0);
+            ui.add(egui::Slider::new(&mut v, lo..=hi).show_value(false)).on_hover_text(tl!("Drag to move the parts between the mate's limits"));
+        });
+        let text = crate::i18n::fmt(tl!("{now}   (limits {lo} to {hi})"), &[("now", &say(now)), ("lo", &say(lo)), ("hi", &say(hi))]);
+        ui.horizontal(|ui| {
+            ui.add_space(42.0);
+            ui.label(egui::RichText::new(text).color(t.accent_text).font(theme::regular(12.0)));
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(42.0);
+            ui.label(egui::RichText::new(say(now)).color(t.accent_text).font(theme::regular(12.0)));
+        });
     }
-}
-
-/// Puts the part where `slide` has it and remembers it for the mate.
-pub(crate) fn set_slide(scene: &Scene, parts: &mut Parts, state: &mut super::mates::MateState, slide: super::mates::Slide, units: super::measure::Units) {
-    let _ = scene;
-    parts.mated.insert(slide.mover, slide.offset(units));
-    state.left_at.insert(slide.mate, slide.at);
-    state.slide = Some(slide);
-    parts.changed();
+    if (v - now).abs() > 1e-12 {
+        let mut poses = std::mem::take(&mut state.poses);
+        a.solve(&mut poses, None, Some((k, v)), &mut state.track);
+        state.poses = poses;
+        state.publish(parts);
+    }
 }
 
 /// A layer's row under its part: a click opens it, the eye shows or hides it.

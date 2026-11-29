@@ -424,11 +424,57 @@ pub struct Look {
     /// Per mesh, how far it is moved from where the model places it (an exploded view);
     /// `None`, or a mesh past the end, is not moved.
     pub offsets: Option<std::sync::Arc<[[f64; 3]]>>,
+    /// Per mesh, a part moved as an assembly's mates move it: turned and shifted from where the
+    /// model places it, before [`Self::offsets`]; `None`, or a mesh past the end, stays put.
+    pub places: Option<std::sync::Arc<[Place]>>,
+}
+
+/// A rigid move of a mesh: turned by `turn` (a rotation matrix, by rows) about the world
+/// origin, then shifted by `shift`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub turn: [[f64; 3]; 3],
+    pub shift: [f64; 3],
+}
+
+impl Place {
+    /// No move at all.
+    pub const IDENTITY: Place = Place { turn: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], shift: [0.0; 3] };
+
+    /// Where world point `p` goes.
+    #[must_use]
+    pub fn apply(&self, p: [f64; 3]) -> [f64; 3] {
+        add(self.rotate(p), self.shift)
+    }
+
+    /// Where direction `v` points after the turn.
+    #[must_use]
+    pub fn rotate(&self, v: [f64; 3]) -> [f64; 3] {
+        self.turn.map(|row| dot(row, v))
+    }
+
+    fn is_finite(&self) -> bool {
+        self.shift.iter().chain(self.turn.iter().flatten()).all(|c| c.is_finite())
+    }
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
 }
 
 impl Look {
     fn offset(&self, mesh: usize) -> [f64; 3] {
         self.offsets.as_ref().and_then(|o| o.get(mesh).copied()).filter(|o| o.iter().all(|c| c.is_finite())).unwrap_or([0.0; 3])
+    }
+
+    /// Where mesh `mesh` is drawn from where the model places it: its place, then its offset.
+    #[must_use]
+    pub fn place(&self, mesh: usize) -> Place {
+        let mut p = self.places.as_ref().and_then(|o| o.get(mesh).copied()).filter(Place::is_finite).unwrap_or(Place::IDENTITY);
+        p.shift = add(p.shift, self.offset(mesh));
+        p
     }
 
     fn hidden(&self, mesh: usize) -> bool {
@@ -584,7 +630,7 @@ fn render_in(
         for (k, m, t) in triangles(meshes, look, run) {
             let colour = colour_of(k, m, t);
             if colour[3] == 255 {
-                scene.draw(&mut target, &m.mesh, t, colour, id_of(k), look.offset(k))?;
+                scene.draw(&mut target, &m.mesh, t, colour, id_of(k), look.place(k))?;
             }
         }
         Ok(())
@@ -623,7 +669,7 @@ fn render_in(
             let mut target = Target { perspective, width, height, rgba, depth, ids, work: 0, pool: Some(&pool), rows };
             for (k, m) in shown() {
                 for t in (0..m.mesh.triangles.len()).filter(|&t| translucent(k, m, t)) {
-                    scene.draw(&mut target, &m.mesh, t, colour_of(k, m, t), id_of(k), look.offset(k))?;
+                    scene.draw(&mut target, &m.mesh, t, colour_of(k, m, t), id_of(k), look.place(k))?;
                 }
             }
             Ok(())
@@ -643,7 +689,7 @@ fn render_in(
                 let (lo, hi) = (run.start.saturating_sub(first).min(lines.len()), run.end.saturating_sub(first).min(lines.len()));
                 first += lines.len();
                 for &[a, b] in lines.get(lo..hi).unwrap_or(&[]) {
-                    scene.line(&m.mesh, [a, b], look.offset(k), (width, height), depth, found);
+                    scene.line(&m.mesh, [a, b], look.place(k), (width, height), depth, found);
                 }
             }
         };
@@ -775,9 +821,9 @@ impl Scene {
 
     /// The pixels of `mesh`'s edge between corners `a` and `b` that nothing nearer in `depth`
     /// hides, in a picture `size` big; pushed onto `out`.
-    fn line(&self, mesh: &TriangleMesh, [a, b]: [u32; 2], offset: [f64; 3], size: (u32, u32), depth: &[f64], out: &mut Vec<usize>) {
+    fn line(&self, mesh: &TriangleMesh, [a, b]: [u32; 2], place: Place, size: (u32, u32), depth: &[f64], out: &mut Vec<usize>) {
         let corner = |i: u32| {
-            usize::try_from(i).ok().and_then(|i| mesh.positions.get(i).copied()).filter(|p| p.iter().all(|c| c.is_finite())).map(|p| add(p, offset))
+            usize::try_from(i).ok().and_then(|i| mesh.positions.get(i).copied()).filter(|p| p.iter().all(|c| c.is_finite())).map(|p| place.apply(p))
         };
         let (Some(pa), Some(pb)) = (corner(a), corner(b)) else { return };
         let [right, up, forward] = self.basis;
@@ -811,16 +857,16 @@ impl Scene {
 
     /// Draw triangle `t` of `mesh` into `target` in straight-RGBA `colour`; refused once the
     /// target's work allowance is spent.
-    fn draw(&self, target: &mut Target, mesh: &TriangleMesh, t: usize, colour: [u8; 4], id: u32, offset: [f64; 3]) -> Result<(), RenderError> {
+    fn draw(&self, target: &mut Target, mesh: &TriangleMesh, t: usize, colour: [u8; 4], id: u32, place: Place) -> Result<(), RenderError> {
         let Some(world) = mesh.triangles.get(t).and_then(|tri| corners(mesh, tri)) else {
             return Ok(());
         };
-        let world = world.map(|p| add(p, offset));
+        let world = world.map(|p| place.apply(p));
         let Some(face) = unit_cross(span(at3(&world, 0), at3(&world, 1)), span(at3(&world, 0), at3(&world, 2))) else {
             return Ok(());
         };
         let stored = stored_normals(mesh, t);
-        let normal = |k: usize| stored.and_then(|n| n.get(k).copied().flatten()).unwrap_or(face);
+        let normal = |k: usize| stored.and_then(|n| n.get(k).copied().flatten()).map(|n| place.rotate(n)).unwrap_or(face);
         // Without stored normals the triangle is flat: one shade, lit along the view ray to its first corner.
         let flat = stored.is_none().then(|| self.shade(at3(&world, 0), normal(0)));
         // With a section on, a face turned away from the eye is the inside of a cut part: flat
