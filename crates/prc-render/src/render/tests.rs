@@ -484,6 +484,7 @@ fn several_cores_pick_the_same_meshes_as_one() {
         section: Some(Section { normal: [1.0, 0.2, 0.0], offset: 0.4 }),
         outlines: Some(meshes.iter().map(|m| crate::outline_edges(&m.mesh)).collect()),
         offsets: Some((0..12).map(|k| [0.0, f64::from(k) * 0.02, 0.0]).collect()),
+        places: Some((0..12).map(|k| crate::Place { shift: [f64::from(k) * 0.01, 0.0, 0.0], ..crate::Place::IDENTITY }).collect()),
     };
     let one = render_in(&meshes, &ortho(4.0), &small(), &look, Some(1)).unwrap();
     for workers in [2, 5] {
@@ -555,4 +556,20 @@ fn a_parts_edges_are_drawn_where_nothing_hides_them() {
     // Hidden: hide the near square and draw only the far one's edges where the near one was.
     let behind = Look { hidden: vec![false, false], ..look.clone() };
     assert_eq!(render_look(&meshes, &ortho(4.0), &small(), &behind).unwrap(), lined);
+}
+
+#[test]
+fn a_place_turns_and_shifts_a_mesh_as_moving_its_corners_would() {
+    // A quarter turn about z, then a shift: drawn the same as the mesh with its corners moved.
+    let turn = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let place = crate::Place { turn, shift: [0.3, -0.2, 0.0] };
+    let mesh = quad(0.2, 0.9, 0.0);
+    let mut moved = mesh.clone();
+    for p in &mut moved.mesh.positions {
+        *p = place.apply(*p);
+    }
+    let look = Look { places: Some(vec![place].into()), ..Look::default() };
+    let placed = render_in(&[mesh], &ortho(4.0), &small(), &look, Some(1)).unwrap();
+    let by_hand = render_in(&[moved], &ortho(4.0), &small(), &Look::default(), Some(1)).unwrap();
+    assert_eq!(placed.image, by_hand.image);
 }
