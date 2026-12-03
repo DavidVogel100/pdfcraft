@@ -28,9 +28,11 @@ mod solver;
 mod standard;
 #[cfg(test)]
 mod tests;
+mod tour;
 mod tree;
 
 pub(crate) use measure::measure_controls;
+pub(crate) use tour::{help_controls, show as tour_show};
 use scene::Scene;
 pub(crate) use tree::{explode_controls, file_controls, section_controls, tree_panel};
 
@@ -80,6 +82,8 @@ pub(crate) struct View3d {
     sheet_error: Option<String>,
     /// The model a right-button drag is on, from its start until the button is up.
     right_drag: Option<(usize, usize)>,
+    /// The "How to use" balloons.
+    tour: tour::Tour,
     /// A file made from a model (its name and bytes), for the app to save.
     /// Or why it could not be made.
     export: Option<Result<(String, Vec<u8>), String>>,

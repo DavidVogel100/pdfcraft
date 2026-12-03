@@ -129,11 +129,12 @@ pub(crate) fn explode_controls(ui: &mut egui::Ui, t: &Tokens, view: &mut View3d)
     }
     let before = view.explode;
     let e = &mut view.explode;
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         ui.add(icons::image("move", 16.0, t.icon));
         ui.add(crate::widgets::checkbox(&mut e.on, egui::RichText::new(tl!("Explode")).font(theme::medium(13.0))))
             .on_hover_text(tl!("Take the assembly apart to see every part"));
     });
+    super::tour::mark(ui, super::tour::Spot::Explode, row.response.rect);
     if e.on {
         ui.label(egui::RichText::new(tl!("How far apart")).color(t.text_muted).font(theme::regular(12.0)));
         cut_slider(ui, t, &mut e.amount).on_hover_text(tl!("Drag to spread the parts out or bring them together"));
@@ -311,10 +312,11 @@ pub(crate) fn section_controls(ui: &mut egui::Ui, t: &Tokens, view: &mut View3d)
     let before = view.section;
     let s = &mut view.section;
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         ui.add(icons::image("scissors", 16.0, t.icon));
         ui.add(crate::widgets::checkbox(&mut s.on, egui::RichText::new(tl!("Section view")).font(theme::medium(13.0))));
     });
+    super::tour::mark(ui, super::tour::Spot::Section, row.response.rect);
     if s.on {
         ui.horizontal(|ui| {
             for (plane, label) in [(Plane::Front, "Front"), (Plane::Top, "Top"), (Plane::Right, "Right")] {
@@ -360,6 +362,16 @@ fn cut_slider(ui: &mut egui::Ui, t: &Tokens, at: &mut f32) -> egui::Response {
 
 /// The Model Tree: each shown 3D model's assembly.
 pub(crate) fn tree_panel(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut View3d) {
+    let top = ui.cursor().top();
+    tree_models(ui, t, info, view);
+    // The list as far as it shows, for the "How to use" balloon about it.
+    let shown = Rect::from_x_y_ranges(ui.min_rect().x_range(), top..=ui.cursor().top().max(top + 20.0)).intersect(ui.clip_rect());
+    if shown.is_positive() {
+        super::tour::mark(ui, super::tour::Spot::Tree, Rect::from_min_size(shown.min, vec2(shown.width(), shown.height().min(160.0))));
+    }
+}
+
+fn tree_models(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut View3d) {
     let several = info.annots_3d.len() > 1;
     let mut any = false;
     for model in &info.annots_3d {
@@ -662,6 +674,7 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
     ui.add_space(6.0);
     ui.separator();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    super::tour::mark(ui, super::tour::Spot::Mates, rect);
     let header = format!("{title} ({})", list.len());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, &header));
     let press = theme::Press::track(ui, &resp);
@@ -723,6 +736,9 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
         let modelled = state.assembly.as_ref().is_some_and(|a| a.unsupported.contains(&k));
         if modelled {
             tip.push_str(&format!("\n{}", tl!("Not moved by the viewer yet: the parts it joins are held by their other mates")));
+        }
+        if state.assembly.as_ref().is_some_and(|a| a.broken.contains(&k)) {
+            tip.push_str(&format!("\n{}", tl!("Not met in the model as saved (it may point at a part suppressed or changed since), so it moves nothing")));
         }
         if resp.on_hover_text(tip).clicked() {
             if picked {
