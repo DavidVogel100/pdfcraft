@@ -193,3 +193,42 @@ fn a_distance_mate_keeps_its_gap() {
     let p = poses[block].apply([0.0, 0.0, 15.0]);
     assert!((p[0] - 12.0).abs() < 0.05 && (p[2] - 15.0).abs() < 1e-3, "{p:?}");
 }
+
+/// A washer's round edge coincident with a plate's top face: it slides across the face, but
+/// stays on it and doesn't tip (as an axis it would have had to lie in the face).
+#[test]
+fn a_round_edge_on_a_face_slides_across_it_flat() {
+    let s = scene(&[("Plate-1", [0.0; 3]), ("Washer-1", [0.0, 0.0, 1.0])]);
+    let a = build(
+        &s,
+        r#"{"format":"pdfcraft-mates","mates":[{"name":"Coincident1","type":"MateCoincident","entities":[
+            {"component":"Plate-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]},
+            {"component":"Washer-1","kind":"circle","point":[0,0,0],"direction":[0,0,1],"radius":4}]}]}"#,
+        &["Plate-1"],
+    );
+    assert!(a.unmet(&vec![Place::IDENTITY; a.bodies.len()], &Track::default()).is_empty(), "met as modelled");
+    let washer = body(&a, &s, "Washer-1");
+    let mut poses = vec![Place::IDENTITY; a.bodies.len()];
+    // Pulled across and up, seen from the front: it slides across, and doesn't lift.
+    drag(&a, &mut poses, washer, [0.0, 0.0, 1.0], [15.0, 0.0, 10.0], [0.0, 1.0, 0.0]);
+    let p = poses[washer].apply([0.0, 0.0, 0.0]);
+    assert!(p[0] > 10.0 && p[2].abs() < 1e-3, "{p:?}");
+    assert!(close(poses[washer].rotate([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0], 1e-6));
+}
+
+/// A mate the model as saved doesn't meet (faces 5 apart said to touch, as when it points at a
+/// part changed since) is set aside: it moves nothing, and the part stays where it is.
+#[test]
+fn a_mate_not_met_as_saved_is_set_aside() {
+    let s = scene(&[("Base-1", [0.0; 3]), ("Block-1", [0.0, 0.0, 5.0])]);
+    let a = build(
+        &s,
+        r#"{"format":"pdfcraft-mates","mates":[{"name":"Coincident1","type":"MateCoincident","entities":[
+            {"component":"Base-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]},
+            {"component":"Block-1","kind":"plane","point":[0,0,5],"direction":[0,0,-1]}]}]}"#,
+        &["Base-1"],
+    );
+    assert_eq!(a.broken, vec![0]);
+    let poses = vec![Place::IDENTITY; a.bodies.len()];
+    assert!(a.unmet(&poses, &Track::default()).is_empty());
+}

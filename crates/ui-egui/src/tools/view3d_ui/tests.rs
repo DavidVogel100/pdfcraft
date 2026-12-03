@@ -1069,6 +1069,8 @@ fn view3d_mates() {
         let all = m.mates.mates.clone().unwrap();
         let unsupported: Vec<&str> = a.unsupported.iter().map(|&k| all.mates[k].name.as_str()).collect();
         eprintln!("{} bodies; not modelled: {unsupported:?}", a.bodies.len());
+        let broken: Vec<&str> = a.broken.iter().map(|&k| all.mates[k].name.as_str()).collect();
+        eprintln!("set aside, not met as saved: {broken:?}");
         let unmet: Vec<&str> = a.unmet(&m.mates.poses, &m.mates.track).iter().map(|&k| all.mates[k].name.as_str()).collect();
         assert!(unmet.is_empty(), "met as modelled: {unmet:?}");
     }

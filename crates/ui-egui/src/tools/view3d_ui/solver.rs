@@ -101,6 +101,9 @@ pub(crate) struct Assembly {
     /// Mates the solver does not model yet, by index: they are listed, the parts they join kept
     /// by their other mates.
     pub(crate) unsupported: Vec<usize>,
+    /// Mates not met with the parts where the model has them (one pointing at a part suppressed
+    /// or changed since, say), by index: as in SOLIDWORKS, a mate in error moves nothing.
+    pub(crate) broken: Vec<usize>,
     /// Per body, the equations that touch it.
     touches: Vec<Vec<usize>>,
 }
@@ -178,6 +181,16 @@ impl Assembly {
                 a.unsupported.push(k);
                 continue;
             }
+            // A round edge coincident with a face (or another round edge) lies in it: its own
+            // plane (its centre, its axis as the normal) coincides, not its axis.
+            if m.kind.contains("Coincident") && sides.len() == 2 {
+                let round = |e: usize| m.entities[e].kind == "circle";
+                for (e, other) in [(0, 1), (1, 0)] {
+                    if round(e) && (sides[other].kind == Kind::Plane || round(other)) {
+                        sides[e].kind = Kind::Plane;
+                    }
+                }
+            }
             match rule_of(m, &sides, per) {
                 Some(rule) => {
                     let mut eq = Equation { mate: k, rule, sides, sign: 1.0, outside: true };
@@ -186,6 +199,13 @@ impl Assembly {
                 }
                 None => a.unsupported.push(k),
             }
+        }
+        // A mate the model as saved doesn't meet would pull its parts out of place: set aside.
+        let here = vec![Place::IDENTITY; a.bodies.len()];
+        let broken = a.unmet(&here, &Track::default());
+        if !broken.is_empty() {
+            a.equations.retain(|eq| !broken.contains(&eq.mate));
+            a.broken = broken;
         }
         a.touches = vec![Vec::new(); a.bodies.len()];
         for (i, eq) in a.equations.iter().enumerate() {

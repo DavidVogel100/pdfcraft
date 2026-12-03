@@ -100,6 +100,64 @@ foreach ($c in @(X $doc 'GetComponents' $false)) {
     })
 }
 
+# A mate side SOLIDWORKS loses: for a face of a part inside a sub-assembly it can name the top
+# assembly and give no face, only where the face is (point, direction, radius). The part is found by
+# that: the one with a flat face through the point, or a round face of that radius about it.
+$script:faceCache = $null
+function Get-FaceCache {
+    if ($null -ne $script:faceCache) { return $script:faceCache }
+    $script:faceCache = New-Object System.Collections.ArrayList
+    foreach ($c in @(X $doc 'GetComponents' $false)) {
+        if ($null -eq $c -or (Try-X $c 'GetSuppression2') -eq 0) { continue }
+        $bodies = @(Try-X $c 'GetBodies2' 0) | Where-Object { $null -ne $_ }
+        if ($bodies.Count -eq 0) { continue }
+        $inv = Try-X (Try-X $c 'Transform2') 'Inverse'
+        if ($null -eq $inv) { continue }
+        # Each face's shape read once: flat (normal, a point) or round (axis point, axis, radius).
+        $faces = foreach ($b in $bodies) {
+            foreach ($f in @(Try-X $b 'GetFaces')) {
+                if ($null -eq $f) { continue }
+                $sf = Try-X $f 'GetSurface'
+                if ($null -eq $sf) { continue }
+                if (Try-X $sf 'IsPlane') { [pscustomobject]@{ face = $f; plane = [double[]](Try-X $sf 'PlaneParams'); cyl = $null } }
+                elseif (Try-X $sf 'IsCylinder') { [pscustomobject]@{ face = $f; plane = $null; cyl = [double[]](Try-X $sf 'CylinderParams') } }
+            }
+        }
+        [void]$script:faceCache.Add(@{ name = (X $c 'Name2'); inv = $inv; faces = @($faces) })
+    }
+    $script:faceCache
+}
+function Find-Owner($p, [string]$kind, $others) {
+    $mu = X $sw 'GetMathUtility'
+    $tol = 1e-6
+    $found = @()
+    foreach ($entry in (Get-FaceCache)) {
+        if ($others -contains $entry.name) { continue }
+        $pt = X $mu 'CreatePoint' ([double[]]@([double]$p[0], [double]$p[1], [double]$p[2]))
+        $q = X (X $pt 'MultiplyTransform' $entry.inv) 'ArrayData'
+        foreach ($fc in $entry.faces) {
+            if ($kind -eq 'plane' -and $null -ne $fc.plane) {
+                $pp = $fc.plane
+                $off = [math]::Abs($pp[0] * ($q[0] - $pp[3]) + $pp[1] * ($q[1] - $pp[4]) + $pp[2] * ($q[2] - $pp[5]))
+                if ($off -gt $tol) { continue }
+                $c = Try-X $fc.face 'GetClosestPointOn' $q[0] $q[1] $q[2]
+                $d = if ($null -ne $c) { [math]::Sqrt(($c[0]-$q[0])*($c[0]-$q[0]) + ($c[1]-$q[1])*($c[1]-$q[1]) + ($c[2]-$q[2])*($c[2]-$q[2])) } else { 1 }
+                $found += [pscustomobject]@{ name = $entry.name; d = $d }
+            } elseif (@('cylinder', 'circle', 'line') -contains $kind -and $null -ne $fc.cyl) {
+                $cp = $fc.cyl
+                if ($p.Count -ge 7 -and [double]$p[6] -gt 0 -and [math]::Abs($cp[6] - [double]$p[6]) -gt $tol) { continue }
+                $v = @(($q[0] - $cp[0]), ($q[1] - $cp[1]), ($q[2] - $cp[2]))
+                $x = @(($v[1] * $cp[5] - $v[2] * $cp[4]), ($v[2] * $cp[3] - $v[0] * $cp[5]), ($v[0] * $cp[4] - $v[1] * $cp[3]))
+                if ([math]::Sqrt($x[0]*$x[0] + $x[1]*$x[1] + $x[2]*$x[2]) -gt $tol) { continue }
+                $found += [pscustomobject]@{ name = $entry.name; d = 0 }
+            }
+        }
+    }
+    $best = $found | Sort-Object d | Select-Object -First 1
+    if ($null -ne $best -and $best.d -lt 1e-4) { return $best.name }
+    $null
+}
+
 # One mate feature to a record, or $null when the feature is not a mate.
 function Read-Mate($feat) {
     $m = Try-X $feat 'GetSpecificFeature2'
@@ -122,7 +180,40 @@ function Read-Mate($feat) {
         if ($null -eq $kindId) { $kindId = -1 }
         $kind = if ($kinds.ContainsKey([int]$kindId)) { $kinds[[int]$kindId] } else { 'other' }
         $p = Try-X $e 'EntityParams'
-        $rec = [ordered]@{ component = $owner; kind = $kind; kind_id = [int]$kindId }
+        # ReferenceType2 can't be trusted on its own: on some assemblies it answers 2 for flat faces
+        # and cylinders alike, and 4 for reference planes. The older ReferenceType matched the real
+        # faces every time (0 point, 2 axis or round edge, 3 plane, 4 cylinder), and the face or edge
+        # itself, when SOLIDWORKS gives it, settles it.
+        $old = Try-X $e 'ReferenceType'
+        $round = ($null -ne $p -and $p.Count -ge 7 -and [double]$p[6] -gt 0)
+        switch ($old) {
+            0 { $kind = 'point' }
+            2 { $kind = if ($round) { 'circle' } else { 'line' } }
+            3 { $kind = 'plane' }
+            4 { $kind = 'cylinder' }
+        }
+        $ref = Try-X $e 'Reference'
+        $surf = Try-X $ref 'GetSurface'
+        if ($null -ne $surf) {
+            if (Try-X $surf 'IsPlane') { $kind = 'plane' }
+            elseif (Try-X $surf 'IsCylinder') { $kind = 'cylinder' }
+            elseif (Try-X $surf 'IsCone') { $kind = 'cone' }
+            elseif (Try-X $surf 'IsSphere') { $kind = 'sphere' }
+        } elseif ($null -ne (Try-X $ref 'GetRefPlaneParams')) {
+            $kind = 'plane'
+        } else {
+            $curve = Try-X $ref 'GetCurve'
+            if ($null -ne $curve) {
+                if (Try-X $curve 'IsCircle') { $kind = 'circle' } elseif (Try-X $curve 'IsLine') { $kind = 'line' }
+            }
+        }
+        $lost = ($null -eq $ref -and $null -ne $rc -and (Try-X $rc 'GetPathName') -eq $path)
+        $rec = [ordered]@{ component = $owner; kind = $kind; kind_id = [int]$kindId; old_kind_id = $old }
+        if ($lost -and $null -ne $p -and $p.Count -ge 6) {
+            $others = @($entities | ForEach-Object { $_.component })
+            $found = Find-Owner $p $kind $others
+            if ($null -ne $found) { $rec.component = $found; $rec.found_by = 'position' } else { $rec.found_by = 'none' }
+        }
         if ($null -ne $p -and $p.Count -ge 6) {
             $rec.point = @((To-Mm $p[0]), (To-Mm $p[1]), (To-Mm $p[2]))
             $rec.direction = @((Round-Unit $p[3]), (Round-Unit $p[4]), (Round-Unit $p[5]))
