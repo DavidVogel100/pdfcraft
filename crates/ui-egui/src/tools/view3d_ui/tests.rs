@@ -1160,3 +1160,37 @@ fn view3d_mates() {
     let saved = h.state().session.save_bytes(id).unwrap();
     std::fs::write(out.join("with-mates.pdf"), saved.as_slice()).unwrap();
 }
+
+/// The "How to use" balloons open by themselves on the first model, Next and Back step through
+/// them (pointer clicks, as a user's), Esc closes them, and "How to use" opens them again.
+#[test]
+fn the_how_to_use_balloons_step_through_and_open_again() {
+    use egui_kittest::kittest::Queryable as _;
+    let (mut h, _) = shown();
+    h.run_steps(4);
+    let press = |h: &mut Harness, label: &str| {
+        let at = h.get_by_label(label).rect().center();
+        click(h, at);
+    };
+    h.get_by_label("Turn the model");
+    h.get_by_label("Tip 1 of 7");
+    press(&mut h, "Next");
+    h.get_by_label("Zoom in and out");
+    press(&mut h, "Next");
+    h.get_by_label("Slide the model");
+    press(&mut h, "Back");
+    h.get_by_label("Zoom in and out");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    assert!(h.query_by_label("Zoom in and out").is_none(), "Esc closes the balloons");
+    press(&mut h, "How to use");
+    h.get_by_label("Turn the model");
+    // Through to the end: the last one says Done, and Done closes them.
+    for _ in 0..6 {
+        press(&mut h, "Next");
+    }
+    h.get_by_label("See this again");
+    press(&mut h, "Done");
+    assert!(h.query_by_label("See this again").is_none());
+}
+

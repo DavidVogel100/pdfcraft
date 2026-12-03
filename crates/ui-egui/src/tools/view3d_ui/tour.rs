@@ -179,11 +179,22 @@ pub(crate) fn show(ctx: &egui::Context, t: &Tokens, view: &mut View3d) {
     // the model (pointing down into it). With its target not on screen, in the middle.
     let screen = ctx.content_rect();
     let width = 300.0;
+    // The balloon's size, as last drawn.
+    let size = ctx.memory(|m| m.area_rect(Id::new("view3d-tour"))).map_or(vec2(width + 30.0, 170.0), |r| r.size());
     let (pivot, pos, tip) = match (step.spot, target) {
+        // Off the model, so the press the tip asks for isn't on the balloon: above it, else
+        // below; with no room (a model filling the view), in its top-left corner, not over the
+        // Model Tree beside it.
         (Spot::Model, Some(r)) => {
-            let top = (r.top() + 16.0).max(screen.top() + 8.0);
-            let p = pos2(r.center().x.clamp(screen.left() + width / 2.0 + 8.0, screen.right() - width / 2.0 - 8.0), top);
-            (Align2::CENTER_TOP, p, None)
+            let gap = 12.0;
+            let x = r.center().x.clamp(screen.left() + size.x / 2.0 + 8.0, screen.right() - size.x / 2.0 - 8.0);
+            if r.top() - gap - size.y >= screen.top() + 60.0 {
+                (Align2::CENTER_BOTTOM, pos2(x, r.top() - gap), None)
+            } else if r.bottom() + gap + size.y <= screen.bottom() - 8.0 {
+                (Align2::CENTER_TOP, pos2(x, r.bottom() + gap), None)
+            } else {
+                (Align2::LEFT_TOP, pos2(r.left() + 16.0, r.top() + 16.0), None)
+            }
         }
         (_, Some(r)) => {
             let y = r.center().y.clamp(screen.top() + 60.0, screen.bottom() - 60.0);
