@@ -67,6 +67,15 @@ Write-Host "Reading $([IO.Path]::GetFileName($path)) ..."
 
 # Components, every level, with where each one sits in the assembly.
 $components = New-Object System.Collections.ArrayList
+# Lightweight components don't give their mates' faces (SOLIDWORKS answers with the wrong part and
+# kind of face), so every component must be resolved first. Nothing is resolved here: the script
+# only reads.
+$light = @(@(X $doc 'GetComponents' $false) | Where-Object { $null -ne $_ -and (@(1, 4) -contains (Try-X $_ 'GetSuppression2')) })
+if ($light.Count -gt 0) {
+    $names = ($light | Select-Object -First 5 | ForEach-Object { X $_ 'Name2' }) -join ', '
+    Stop-WithMessage ("$($light.Count) parts are loaded lightweight ($names ...), and SOLIDWORKS doesn't give the mates of lightweight parts.`n" +
+        "In the FeatureManager tree, right-click the top assembly and choose 'Set Lightweight to Resolved', then run this again.")
+}
 foreach ($c in @(X $doc 'GetComponents' $false)) {
     if ($null -eq $c) { continue }
     $xf = $null
@@ -84,7 +93,9 @@ foreach ($c in @(X $doc 'GetComponents' $false)) {
         name       = (X $c 'Name2')
         file       = $file
         fixed      = [bool](Try-X $c 'IsFixed')
-        suppressed = [bool](Try-X $c 'IsSuppressed')
+        # GetSuppression2: 0 suppressed, 1 lightweight, 2 fully resolved, 3 resolved, 4 fully
+        # lightweight. IsSuppressed answers true for lightweight components too, so it can't be used.
+        suppressed = ((Try-X $c 'GetSuppression2') -eq 0)
         transform  = $xf
     })
 }
