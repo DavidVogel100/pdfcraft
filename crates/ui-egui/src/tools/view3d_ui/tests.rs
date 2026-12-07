@@ -982,6 +982,43 @@ fn view3d_dump_names() {
     }
 }
 
+/// A finished 3D PDF with its mates already attached (`VIEW3D_CHECK`), opened as a client opens
+/// it: the mates are read, the assembly is built, and the Mates folder shows under the tree.
+#[test]
+fn view3d_check_mates() {
+    let Some(pdf) = std::env::var_os("VIEW3D_CHECK") else { return };
+    let bytes = std::fs::read(&pdf).unwrap();
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_step_dt(1.0 / 60.0).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("model.pdf", None, bytes.clone()).unwrap();
+        app.choose_right_panel(Some(crate::state::RightPanel::Model3d));
+        app
+    });
+    for _ in 0..6000 {
+        h.run_steps(2);
+        if h.state().views[0].view3d.camera(0, 0).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.run_steps(30);
+    let m = h.state().views[0].view3d.models.get(&(0, 0)).unwrap();
+    assert!(m.mates.error.is_none(), "{:?}", m.mates.error);
+    let all = m.mates.mates.clone().expect("the PDF has mates");
+    let a = m.mates.assembly.clone().expect("the assembly was built");
+    let name = |ks: &[usize]| ks.iter().map(|&k| all.mates[k].name.clone()).collect::<Vec<_>>();
+    eprintln!("{} mates, missing {:?}", all.mates.len(), all.missing);
+    eprintln!("{} bodies; not modelled: {:?}", a.bodies.len(), name(&a.unsupported));
+    eprintln!("set aside, not met as saved: {:?}", name(&a.broken));
+    let header = format!("Mates ({})", all.mates.len());
+    if let Some(out) = std::env::var_os("VIEW3D_OUT") {
+        h.render().unwrap().save(std::path::Path::new(&out).join("check-mates.png")).unwrap();
+    }
+    use egui_kittest::kittest::Queryable;
+    assert!(h.query_by_label(&header).is_some(), "the Mates folder shows as {header:?}");
+    eprintln!("{header} folder shows");
+}
+
 /// Mates on a real assembly: `VIEW3D_PDF` with the mates file `VIEW3D_MATES` attached (as the
 /// SOLIDWORKS exporter writes it). Checks each mate's sides lie on the parts they name, draws one
 /// picked, and writes the PDF with the mates attached to `VIEW3D_OUT/with-mates.pdf`.
