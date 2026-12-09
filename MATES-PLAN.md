@@ -66,6 +66,32 @@ is in SOLIDWORKS". So the viewer gets a real assembly solver:
    freely. Mates that can't all be met are reported, as SOLIDWORKS does.
 6. Tests: each mate type on small made-up assemblies; the reactor by picture.
 
+## Agreed 2026-12-09: safer moving, flexible sub-assemblies, more mate types
+
+David: "I don't think I want the user moving individual parts around. They
+could destroy the PDF." (Moving never changes the file, but an unmated part
+dragged off looks wrecked.) Decided:
+
+1. **Only mated parts move.** A right-drag moves a part only as its mates
+   allow. A part with no mates stays put, like a fixed one (this changes item
+   5 above: unmated parts no longer move freely). A **Put parts back** button
+   by the Mates folder, shown once anything has moved, returns every part to
+   where the model has it. Explode keeps its own Put back.
+2. **Sub-assemblies follow SOLIDWORKS.** A Rigid sub-assembly moves as one
+   block; a Flexible one lets its own parts move by its own mates.
+   - Exporter: writes `"flexible": true` on flexible sub-assembly components
+     (`Component2.Solving`), and the mates inside each flexible sub-assembly
+     (walked from its own document), with names as `Sub-1/Part-1` and points
+     moved into the top assembly by each part's own placement there.
+   - Solver: a part's body is its top component, unless that is flexible:
+     then the child under it, and so on down.
+3. **More mate types**, next: Slot, Profile center, Universal joint, Path,
+   Cam (the exporter samples the path and the cam face).
+4. Then the Fusion 360 and FreeCAD exporters (still not forgotten), and a
+   faster export.
+
+No PR yet: the whole viewer goes up after #6194, as agreed.
+
 ## JSON (version 1)
 
 Lengths in mm, assembly coordinates, the same frame the PRC uses.
