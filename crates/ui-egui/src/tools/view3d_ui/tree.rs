@@ -686,16 +686,17 @@ fn mates_list(ui: &mut egui::Ui, t: &Tokens, scene: &Scene, parts: &mut Parts, s
     if resp.clicked() {
         state.open = !state.open;
     }
-    if !state.open {
-        return;
-    }
+    // Shown with the folder shut too, once a drag has moved anything.
     if !parts.poses.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
-            if ui.button(tl!("Back to as modelled")).on_hover_text(tl!("Every part back where the assembly has it")).clicked() {
+            if ui.button(tl!("Put parts back")).on_hover_text(tl!("Every part back where the assembly has it")).clicked() {
                 state.reset(parts);
             }
         });
+    }
+    if !state.open {
+        return;
     }
     if let Some(a) = state.assembly.clone() {
         let unmet = a.unmet(&state.poses, &state.track);

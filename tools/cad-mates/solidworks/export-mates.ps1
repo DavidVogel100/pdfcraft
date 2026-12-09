@@ -89,7 +89,7 @@ foreach ($c in @(X $doc 'GetComponents' $false)) {
     } catch { }
     $file = $null
     try { $file = [IO.Path]::GetFileName((X $c 'GetPathName')) } catch { }
-    [void]$components.Add([ordered]@{
+    $rec = [ordered]@{
         name       = (X $c 'Name2')
         file       = $file
         fixed      = [bool](Try-X $c 'IsFixed')
@@ -97,8 +97,14 @@ foreach ($c in @(X $doc 'GetComponents' $false)) {
         # lightweight. IsSuppressed answers true for lightweight components too, so it can't be used.
         suppressed = ((Try-X $c 'GetSuppression2') -eq 0)
         transform  = $xf
-    })
+    }
+    # A sub-assembly set Flexible (Solving 1) lets its own parts move by its own mates.
+    if ($file -match '\.sldasm$') { $rec.flexible = ((Try-X $c 'Solving') -eq 1) }
+    [void]$components.Add($rec)
 }
+# Every component by its full name (Sub-1/Part-1), for placing a flexible sub-assembly's mates.
+$byName = @{}
+foreach ($c in @(X $doc 'GetComponents' $false)) { if ($null -ne $c) { $byName[(X $c 'Name2')] = $c } }
 
 # A mate side SOLIDWORKS loses: for a face of a part inside a sub-assembly it can name the top
 # assembly and give no face, only where the face is (point, direction, radius). The part is found by
@@ -158,8 +164,37 @@ function Find-Owner($p, [string]$kind, $others) {
     $null
 }
 
-# One mate feature to a record, or $null when the feature is not a mate.
-function Read-Mate($feat) {
+# A side of a mate read inside a flexible sub-assembly's own document ($ctx: its full name, its
+# document's path, its component in the top assembly), moved into the top assembly: named in full
+# (Sub-1/Part-1, or Sub-1 for the sub-assembly's own planes) and its point and direction moved by
+# where that part sits in the top assembly rather than in the sub-assembly's own document, since a
+# flexible sub-assembly's parts can sit elsewhere in the top. $p as EntityParams gives it (metres).
+function Move-ToTop($ctx, $rc, $p) {
+    $mu = X $sw 'GetMathUtility'
+    $own = ($null -eq $rc -or (Try-X $rc 'GetPathName') -eq $ctx.path)
+    if ($own) {
+        $name = $ctx.name
+        $steps = @((X $ctx.comp 'Transform2'))
+    } else {
+        $name = "$($ctx.name)/$(X $rc 'Name2')"
+        $top = $byName[$name]
+        if ($null -eq $top) { return $null }
+        $steps = @((X (X $rc 'Transform2') 'Inverse'), (X $top 'Transform2'))
+    }
+    $q = $p
+    if ($null -ne $p -and $p.Count -ge 6) {
+        $pt = X $mu 'CreatePoint' ([double[]]@([double]$p[0], [double]$p[1], [double]$p[2]))
+        $v = X $mu 'CreateVector' ([double[]]@([double]$p[3], [double]$p[4], [double]$p[5]))
+        foreach ($t in $steps) { $pt = X $pt 'MultiplyTransform' $t; $v = X $v 'MultiplyTransform' $t }
+        $a = X $pt 'ArrayData'; $b = X $v 'ArrayData'
+        $q = @($a[0], $a[1], $a[2], $b[0], $b[1], $b[2]) + @($p | Select-Object -Skip 6)
+    }
+    @{ name = $name; p = $q }
+}
+
+# One mate feature to a record, or $null when the feature is not a mate. $ctx is $null for the top
+# assembly's own mates, else the flexible sub-assembly they were read in (see Move-ToTop).
+function Read-Mate($feat, $ctx) {
     $m = Try-X $feat 'GetSpecificFeature2'
     if ($null -eq $m) { return $null }
     $typeId = Try-X $m 'Type'
@@ -207,7 +242,12 @@ function Read-Mate($feat) {
                 if (Try-X $curve 'IsCircle') { $kind = 'circle' } elseif (Try-X $curve 'IsLine') { $kind = 'line' }
             }
         }
-        $lost = ($null -eq $ref -and $null -ne $rc -and (Try-X $rc 'GetPathName') -eq $path)
+        $docPath = if ($null -ne $ctx) { $ctx.path } else { $path }
+        $lost = ($null -eq $ref -and $null -ne $rc -and (Try-X $rc 'GetPathName') -eq $docPath)
+        if ($null -ne $ctx) {
+            $moved = Move-ToTop $ctx $rc $p
+            if ($null -eq $moved) { $owner = "$($ctx.name)/$owner" } else { $owner = $moved.name; $p = $moved.p }
+        }
         $rec = [ordered]@{ component = $owner; kind = $kind; kind_id = [int]$kindId; old_kind_id = $old }
         if ($lost -and $null -ne $p -and $p.Count -ge 6) {
             $others = @($entities | ForEach-Object { $_.component })
@@ -265,8 +305,10 @@ function Read-Mate($feat) {
         }
     }
 
+    $mateName = X $feat 'Name'
+    if ($null -ne $ctx) { $mateName = "$mateName ($($ctx.name))" }
     [ordered]@{
-        name       = (X $feat 'Name')
+        name       = $mateName
         type       = $typeName
         type_id    = [int]$typeId
         alignment  = $align
@@ -281,20 +323,39 @@ function Read-Mate($feat) {
 
 # The Mates folder, and any folders the user made inside it.
 $mates = New-Object System.Collections.ArrayList
-function Walk-Mates($parent) {
+function Walk-Mates($parent, $ctx) {
     $f = X $parent 'GetFirstSubFeature'
     while ($null -ne $f) {
         $rec = $null
-        try { $rec = Read-Mate $f } catch { }
+        try { $rec = Read-Mate $f $ctx } catch { }
         if ($null -ne $rec) { [void]$mates.Add($rec) }
-        elseif ((X $f 'GetTypeName2') -eq 'FtrFolder') { Walk-Mates $f }
+        elseif ((X $f 'GetTypeName2') -eq 'FtrFolder') { Walk-Mates $f $ctx }
         $f = X $f 'GetNextSubFeature'
     }
 }
-$feat = X $doc 'FirstFeature'
-while ($null -ne $feat) {
-    if ((X $feat 'GetTypeName2') -eq 'MateGroup') { Walk-Mates $feat }
-    $feat = X $feat 'GetNextFeature'
+function Walk-Doc($d, $ctx) {
+    $feat = X $d 'FirstFeature'
+    while ($null -ne $feat) {
+        if ((X $feat 'GetTypeName2') -eq 'MateGroup') { Walk-Mates $feat $ctx }
+        $feat = X $feat 'GetNextFeature'
+    }
+}
+Walk-Doc $doc $null
+# The mates inside each flexible sub-assembly whose parts can move in the top assembly: one that
+# sits in a rigid sub-assembly moves as part of that block, so its mates change nothing.
+$flex = @{}
+foreach ($c in $components) { if ($c.flexible) { $flex[$c.name] = $true } }
+foreach ($c in $components) {
+    if (-not $c.flexible -or $c.suppressed) { continue }
+    $parts = $c.name -split '/'
+    $free = $true
+    for ($i = 1; $i -lt $parts.Count; $i++) { if (-not $flex[($parts[0..($i - 1)] -join '/')]) { $free = $false } }
+    if (-not $free) { continue }
+    $comp = $byName[$c.name]
+    $subDoc = Try-X $comp 'GetModelDoc2'
+    if ($null -eq $subDoc) { Write-Host "  (couldn't open $($c.name)'s own mates)" -ForegroundColor Yellow; continue }
+    Write-Host "  flexible: $($c.name)"
+    Walk-Doc $subDoc @{ name = $c.name; path = (X $subDoc 'GetPathName'); comp = $comp }
 }
 
 $result = [ordered]@{

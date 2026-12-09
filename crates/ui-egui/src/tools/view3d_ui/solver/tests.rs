@@ -161,18 +161,27 @@ fn gears_turn_together_at_their_ratio() {
     assert!(close(poses[small].apply([30.0, 0.0, 0.0]), [30.0, 0.0, 0.0], 1e-3));
 }
 
-/// A part with no mates moves freely; one fixed does not move.
+/// Only mated parts move: a part with no mates, or held only by a mate not modelled, stays put,
+/// as does a fixed one.
 #[test]
-fn unmated_parts_move_freely_and_fixed_ones_stay() {
-    let s = scene(&[("Base-1", [0.0; 3]), ("Loose-1", [10.0, 0.0, 0.0])]);
-    let mut a = build(&s, r#"{"format":"pdfcraft-mates","mates":[]}"#, &["Base-1"]);
-    let loose_node = s.nodes.iter().position(|n| n.name == "Loose-1").unwrap();
-    let loose = a.free_body(&s, loose_node);
-    let base = a.free_body(&s, 2);
-    assert!(a.is_fixed(base) || a.body_of(&s, 2).is_some_and(|b| a.is_fixed(b)) || base != loose);
-    let mut poses = vec![Place::IDENTITY; a.bodies.len()];
-    drag(&a, &mut poses, loose, [10.0, 0.0, 0.0], [10.0, 25.0, 0.0], [0.0, 0.0, -1.0]);
-    assert!(close(poses[loose].apply([10.0, 0.0, 0.0]), [10.0, 25.0, 0.0], 0.05));
+fn only_parts_held_by_mates_move() {
+    let s = scene(&[("Base-1", [0.0; 3]), ("Loose-1", [10.0, 0.0, 0.0]), ("Odd-1", [20.0, 0.0, 0.0]), ("Pin-1", [0.0, 0.0, 5.0])]);
+    let a = build(
+        &s,
+        r#"{"format":"pdfcraft-mates","mates":[
+            {"name":"Odd1","type":"MateNoSuchType","entities":[
+                {"component":"Base-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]},
+                {"component":"Odd-1","kind":"plane","point":[20,0,0],"direction":[0,0,1]}]},
+            {"name":"Coincident1","type":"MateCoincident","entities":[
+                {"component":"Base-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]},
+                {"component":"Pin-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]}]}]}"#,
+        &["Base-1"],
+    );
+    let node = |n: &str| s.nodes.iter().position(|x| x.name == n).unwrap();
+    assert_eq!(a.body_of(&s, node("Loose-1")), None, "no mate names it");
+    assert!(!a.movable(body(&a, &s, "Odd-1")), "only a mate not modelled holds it");
+    assert!(!a.movable(body(&a, &s, "Base-1")), "fixed");
+    assert!(a.movable(body(&a, &s, "Pin-1")));
     let _ = dot;
 }
 
@@ -231,4 +240,60 @@ fn a_mate_not_met_as_saved_is_set_aside() {
     assert_eq!(a.broken, vec![0]);
     let poses = vec![Place::IDENTITY; a.bodies.len()];
     assert!(a.unmet(&poses, &Track::default()).is_empty());
+}
+
+/// A flexible sub-assembly's own parts move by its own mates: an arm on a pin turns while the
+/// sub-assembly's fixed base stays locked to the frame. Set rigid, the arm is part of the one
+/// block, which the lock holds still.
+#[test]
+fn a_flexible_sub_assembly_moves_inside_a_rigid_one_does_not() {
+    let mut s = Scene::default();
+    let mut add = |s: &mut Scene, name: &str, parent: Option<usize>, centre: Option<[f64; 3]>| {
+        let k = s.nodes.len();
+        s.nodes.push(Node { name: name.into(), parent, ..Node::default() });
+        if let Some(p) = parent {
+            s.nodes[p].children.push(k);
+        }
+        s.centres.push(centre);
+        k
+    };
+    let top = add(&mut s, "Top", None, None);
+    let cfg = add(&mut s, "Default", Some(top), None);
+    add(&mut s, "Frame-1", Some(cfg), Some([0.0, 0.0, -5.0]));
+    let sub = add(&mut s, "Sub-1", Some(cfg), Some([0.0; 3]));
+    add(&mut s, "Base-1", Some(sub), Some([0.0; 3]));
+    add(&mut s, "Arm-1", Some(sub), Some([10.0, 0.0, 0.0]));
+    s.bounds = Some(Bounds { min: [-50.0; 3], max: [50.0; 3] });
+    let mates = |flexible: bool| {
+        format!(
+            r#"{{"format":"pdfcraft-mates","components":[
+                {{"name":"Frame-1","fixed":true}},{{"name":"Sub-1","flexible":{flexible}}},{{"name":"Sub-1/Base-1","fixed":true}},{{"name":"Sub-1/Arm-1"}}],
+            "mates":[
+                {{"name":"Lock1","type":"MateLock","entities":[
+                    {{"component":"Frame-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]}},
+                    {{"component":"Sub-1/Base-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]}}]}},
+                {{"name":"Concentric1","type":"MateConcentric","entities":[
+                    {{"component":"Sub-1/Base-1","kind":"cylinder","point":[0,0,0],"direction":[0,0,1],"radius":2}},
+                    {{"component":"Sub-1/Arm-1","kind":"cylinder","point":[0,0,0],"direction":[0,0,1],"radius":2}}]}},
+                {{"name":"Coincident1","type":"MateCoincident","entities":[
+                    {{"component":"Sub-1/Base-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]}},
+                    {{"component":"Sub-1/Arm-1","kind":"plane","point":[0,0,0],"direction":[0,0,1]}}]}}]}}"#
+        )
+    };
+    let node = |n: &str| s.nodes.iter().position(|x| x.name == n).unwrap();
+    let (arm, base) = (node("Arm-1"), node("Base-1"));
+
+    let a = build(&s, &mates(true), &["Frame-1"]);
+    let (b_arm, b_base) = (a.body_of(&s, arm).unwrap(), a.body_of(&s, base).unwrap());
+    assert_ne!(b_arm, b_base, "flexible: the arm is a body of its own");
+    assert_eq!(a.bodies[b_base], sub, "the base, fixed inside, moves with the sub-assembly");
+    assert!(a.movable(b_arm));
+    let mut poses = vec![Place::IDENTITY; a.bodies.len()];
+    drag(&a, &mut poses, b_arm, [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, -1.0]);
+    assert!(close(poses[b_arm].apply([10.0, 0.0, 0.0]), [0.0, 10.0, 0.0], 1.0), "the arm turned on its pin (a drag lags a little)");
+    assert!(close(poses[b_base].apply([5.0, 0.0, 0.0]), [5.0, 0.0, 0.0], 1e-3), "the sub-assembly stayed locked");
+
+    let a = build(&s, &mates(false), &["Frame-1"]);
+    assert_eq!(a.body_of(&s, arm), a.body_of(&s, base), "rigid: one block");
+    assert_eq!(a.bodies[a.body_of(&s, arm).unwrap()], sub);
 }

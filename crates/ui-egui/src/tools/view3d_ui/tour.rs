@@ -61,7 +61,7 @@ const STEPS: [Step; 9] = [
         spot: Spot::Model,
         mouse: Mouse::Right,
         title: "Move a part",
-        body: "Hold the RIGHT mouse button down on a part and move the mouse. The part moves the way it moves in the real assembly: it slides, turns, or stays put, and the parts joined to it follow.",
+        body: "Hold the RIGHT mouse button down on a part and move the mouse. The part moves the way it moves in the real assembly: it slides, turns, or stays put, and the parts joined to it follow. Parts with no mates stay put.",
     },
     Step {
         spot: Spot::Tree,
@@ -85,7 +85,7 @@ const STEPS: [Step; 9] = [
         spot: Spot::Mates,
         mouse: Mouse::Left,
         title: "How the parts fit",
-        body: "The Mates folder, at the end of the list, shows how the parts are joined. Back to as modelled puts every part back where it started.",
+        body: "The Mates folder, at the end of the list, shows how the parts are joined. Put parts back returns every part to where it started. Moving parts never changes the file.",
     },
     Step {
         spot: Spot::Help,

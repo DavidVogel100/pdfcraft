@@ -4,6 +4,7 @@
 //! model tree by the same names; its axes and planes are in millimetres, in the assembly's own
 //! coordinates, which a 3D PDF keeps.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Stroke, pos2};
@@ -28,13 +29,16 @@ struct File {
     components: Vec<Component>,
 }
 
-/// A component as the exporter lists it: whether the CAD program fixed it in place.
+/// A component as the exporter lists it: whether the CAD program fixed it in place, and, for a
+/// sub-assembly, whether it is flexible (its own parts move by its own mates) or rigid.
 #[derive(Deserialize, Default, Clone, Debug)]
 struct Component {
     #[serde(default)]
     name: String,
     #[serde(default)]
     fixed: bool,
+    #[serde(default)]
+    flexible: bool,
 }
 
 /// One mate as the exporter wrote it.
@@ -93,6 +97,8 @@ pub(crate) struct Mates {
     pub(crate) missing: Vec<String>,
     /// The nodes of the components the CAD program fixed in place.
     pub(crate) fixed: Vec<usize>,
+    /// The nodes of the sub-assemblies set flexible.
+    pub(crate) flexible: Vec<usize>,
 }
 
 impl Mates {
@@ -126,7 +132,8 @@ impl Mates {
             })
             .collect();
         let fixed = f.components.iter().filter(|c| c.fixed).filter_map(|c| find(&paths, &c.name)).collect();
-        Ok(Mates { file: file.to_owned(), source: f.source, mates, nodes, missing, fixed })
+        let flexible = f.components.iter().filter(|c| c.flexible).filter_map(|c| find(&paths, &c.name)).collect();
+        Ok(Mates { file: file.to_owned(), source: f.source, mates, nodes, missing, fixed, flexible })
     }
 
     /// The mates that hold `node` or a part under it, in file order.
@@ -321,6 +328,34 @@ fn unit(a: [f64; 3]) -> [f64; 3] {
 }
 
 /// The highest component above `node` (itself when it is one at the top): what moves as one.
+/// The component `node` moves with as one solid: its top-level component, unless that is a
+/// flexible sub-assembly, whose own parts then move each on their own (down through flexible
+/// ones inside it). A part fixed inside a flexible sub-assembly moves with the sub-assembly.
+pub(crate) fn body_component(scene: &Scene, node: usize, flexible: &HashSet<usize>, fixed: &HashSet<usize>) -> usize {
+    let mut chain = Vec::new();
+    let mut at = Some(node);
+    while let Some(n) = at {
+        if scene.nodes.get(n).is_some_and(|x| is_component(&x.name)) {
+            chain.push(n);
+        }
+        at = scene.nodes.get(n).and_then(|x| x.parent).filter(|&p| p != n);
+        if chain.len() > 64 {
+            break;
+        }
+    }
+    chain.reverse();
+    let Some(&first) = chain.first() else { return node };
+    let mut body = first;
+    for pair in chain.windows(2) {
+        if flexible.contains(&pair[0]) && !fixed.contains(&pair[1]) {
+            body = pair[1];
+        } else {
+            break;
+        }
+    }
+    body
+}
+
 pub(crate) fn top_component(scene: &Scene, node: usize) -> usize {
     let mut top = node;
     let mut up = scene.nodes.get(node).and_then(|n| n.parent);
@@ -387,20 +422,22 @@ impl MateState {
         self.assembly = Some(Arc::new(built));
     }
 
-    /// The assembly, built empty when the document has no mates (parts then move freely).
+    /// The assembly, built empty when the document has no mates (no part then moves).
     pub(crate) fn assembly_mut(&mut self, scene: &Scene) -> &mut super::solver::Assembly {
         let a = self.assembly.get_or_insert_with(|| Arc::new(super::solver::Assembly::build(scene, &Mates::default(), &Default::default(), Units::of(scene))));
         Arc::make_mut(a)
     }
 
-    /// Where the parts are, for drawing: per top-level component moved, its place.
+    /// Where the parts are, for drawing: once any has moved, every body's place (a part of a
+    /// flexible sub-assembly that stayed must not follow the sub-assembly's own move); none when
+    /// nothing has moved.
     pub(crate) fn publish(&self, parts: &mut super::tree::Parts) {
         parts.poses.clear();
-        if let Some(a) = &self.assembly {
+        if let Some(a) = &self.assembly
+            && self.poses.iter().any(|p| *p != Place::IDENTITY)
+        {
             for (b, p) in self.poses.iter().enumerate() {
-                if *p != Place::IDENTITY
-                    && let Some(&node) = a.bodies.get(b)
-                {
+                if let Some(&node) = a.bodies.get(b) {
                     parts.poses.insert(node, *p);
                 }
             }

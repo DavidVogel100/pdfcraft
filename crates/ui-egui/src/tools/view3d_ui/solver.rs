@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use pdfcraft_prc_render::Place;
 
-use super::mates::{Mate, Mates, top_component};
+use super::mates::{Mate, Mates, body_component};
 use super::measure::Units;
 use super::scene::{Scene, add, cross, dot, normalize, scale, sub};
 
@@ -106,6 +106,9 @@ pub(crate) struct Assembly {
     pub(crate) broken: Vec<usize>,
     /// Per body, the equations that touch it.
     touches: Vec<Vec<usize>>,
+    /// The flexible sub-assemblies and fixed components (nodes): what a part's body is.
+    flexible: HashSet<usize>,
+    fixed_nodes: HashSet<usize>,
 }
 
 /// A part being dragged: its body, the point pressed (as modelled), and where it should be.
@@ -129,10 +132,11 @@ impl Assembly {
     /// program fixed in place.
     pub(crate) fn build(scene: &Scene, mates: &Mates, fixed: &HashSet<usize>, units: Units) -> Assembly {
         let per = units.mm_per_unit.max(1e-12);
-        let mut a = Assembly::default();
+        let fixed_nodes = fixed.iter().chain(&mates.fixed).copied().collect();
+        let mut a = Assembly { flexible: mates.flexible.iter().copied().collect(), fixed_nodes, ..Assembly::default() };
         let mut body_of: HashMap<usize, usize> = HashMap::new();
         let mut body = |a: &mut Assembly, node: usize| -> usize {
-            let top = top_component(scene, node);
+            let top = body_component(scene, node, &a.flexible, &a.fixed_nodes);
             *body_of.entry(top).or_insert_with(|| {
                 a.bodies.push(top);
                 a.fixed.push(fixed.contains(&top));
@@ -220,28 +224,21 @@ impl Assembly {
         a
     }
 
-    /// The body `node` moves with, if any mate moves it, or it has none at all (it then moves
-    /// freely, as an unmated part in SOLIDWORKS).
+    /// The body `node` moves with, if any mate names it.
     pub(crate) fn body_of(&self, scene: &Scene, node: usize) -> Option<usize> {
-        let top = top_component(scene, node);
+        let top = body_component(scene, node, &self.flexible, &self.fixed_nodes);
         self.bodies.iter().position(|&b| b == top)
-    }
-
-    /// Adds an unmated part as a free body, so it can be dragged; its index.
-    pub(crate) fn free_body(&mut self, scene: &Scene, node: usize) -> usize {
-        let top = top_component(scene, node);
-        if let Some(b) = self.bodies.iter().position(|&b| b == top) {
-            return b;
-        }
-        self.bodies.push(top);
-        self.fixed.push(false);
-        self.centres.push(scene.centres.get(top).copied().flatten().unwrap_or([0.0; 3]));
-        self.touches.push(Vec::new());
-        self.bodies.len() - 1
     }
 
     pub(crate) fn is_fixed(&self, body: usize) -> bool {
         self.fixed.get(body).copied().unwrap_or(true)
+    }
+
+    /// Whether a drag may move `body`: not fixed, and held by a mate the solver models. A part
+    /// with no mates (or only ones not modelled or set aside) stays put, so a client can't pull
+    /// the model apart (David, 9 Dec 2026).
+    pub(crate) fn movable(&self, body: usize) -> bool {
+        !self.is_fixed(body) && self.touches.get(body).is_some_and(|t| !t.is_empty())
     }
 
     /// The current value of mate `mate`'s distance or angle, as the Mates list shows it
