@@ -378,11 +378,11 @@ fn start_part_drag(m: &mut Model, p: Pos2) {
     // Inside the picture, so the casts are exact.
     let Some(world) = (x >= 0.0 && y >= 0.0).then(|| f.point_at(x as u32, y as u32, &seen)).flatten() else { return };
     let a = m.mates.assembly_mut(&scene);
-    let body = a.body_of(&scene, node).unwrap_or_else(|| a.free_body(&scene, node));
-    if a.is_fixed(body) {
+    // Only a part its mates let move: one with none stays put, as a fixed one does.
+    let Some(body) = a.body_of(&scene, node).filter(|&b| a.movable(b)) else {
         m.mates.stuck = true;
         return;
-    }
+    };
     let count = a.bodies.len();
     m.mates.poses.resize(count, pdfcraft_prc_render::Place::IDENTITY);
     let place = m.mates.poses[body];
