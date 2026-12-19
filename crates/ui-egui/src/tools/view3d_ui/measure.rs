@@ -11,7 +11,8 @@ use super::scene::Scene;
 /// The measuring colour: drawn over any model colour.
 const INK: Color32 = Color32::from_rgb(0xE0, 0x1B, 0x8A);
 
-/// One model's measurement: the faces picked (one or two) and what they read.
+/// One model's measurement being made: the faces picked (one or two) and what they read; and
+/// the measurements made before it, which stay on the model until each is deleted.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Measure {
     pub(crate) picks: Vec<Picked>,
@@ -20,6 +21,8 @@ pub(crate) struct Measure {
     pub(crate) edges: Vec<Vec<[f64; 3]>>,
     /// Per reading, where the user dragged its label: from the point it measures, on screen.
     pub(crate) moved: Vec<Option<egui::Vec2>>,
+    /// The measurements finished before this one, oldest first (each with no `kept` of its own).
+    pub(crate) kept: Vec<Measure>,
 }
 
 impl Measure {
@@ -43,8 +46,79 @@ impl Measure {
 
     fn start_again_after_two(&mut self) {
         if self.picks.len() >= 2 {
-            self.clear();
+            self.finish();
         }
+    }
+
+    /// The measurement being made is finished: it stays on the model (when it read anything)
+    /// and the next click starts a new one.
+    pub(crate) fn finish(&mut self) {
+        if self.readings.is_empty() {
+            self.clear();
+            return;
+        }
+        let done = Measure {
+            picks: std::mem::take(&mut self.picks),
+            readings: std::mem::take(&mut self.readings),
+            edges: std::mem::take(&mut self.edges),
+            moved: std::mem::take(&mut self.moved),
+            kept: Vec::new(),
+        };
+        self.kept.push(done);
+    }
+
+    /// Every measurement on the model, the one being made last.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Measure> {
+        self.kept.iter().chain(std::iter::once(self))
+    }
+
+    /// Label `g` (counted across `all`): the measurement it is in (`None` for the one being
+    /// made) and its reading there.
+    fn find(&self, g: usize) -> Option<(Option<usize>, usize)> {
+        let mut first = 0;
+        for (s, m) in self.all().enumerate() {
+            if g < first + m.readings.len() {
+                return Some(((s < self.kept.len()).then_some(s), g - first));
+            }
+            first += m.readings.len();
+        }
+        None
+    }
+
+    /// Where label `g` was dragged to, and its place within its measurement.
+    pub(crate) fn moved_mut(&mut self, g: usize) -> Option<(&mut Option<egui::Vec2>, usize)> {
+        let (s, k) = self.find(g)?;
+        let m = match s {
+            Some(s) => self.kept.get_mut(s)?,
+            None => self,
+        };
+        Some((m.moved.get_mut(k)?, k))
+    }
+
+    /// Deletes label `g`'s reading; a measurement left with none goes with it.
+    pub(crate) fn remove(&mut self, g: usize) {
+        let Some((s, k)) = self.find(g) else { return };
+        let m = match s {
+            Some(s) => &mut self.kept[s],
+            None => &mut *self,
+        };
+        m.readings.remove(k);
+        if k < m.moved.len() {
+            m.moved.remove(k);
+        }
+        if m.readings.is_empty() {
+            match s {
+                Some(s) => {
+                    self.kept.remove(s);
+                }
+                None => self.clear(),
+            }
+        }
+    }
+
+    /// How many labels there are, across every measurement.
+    pub(crate) fn count(&self) -> usize {
+        self.all().map(|m| m.readings.len()).sum()
     }
 
     fn read(&mut self) {
@@ -62,11 +136,18 @@ impl Measure {
         self.moved = vec![None; self.readings.len()];
     }
 
+    /// Drops the measurement being made (those kept stay).
     pub(crate) fn clear(&mut self) {
         self.picks.clear();
         self.readings.clear();
         self.edges.clear();
         self.moved.clear();
+    }
+
+    /// Drops every measurement.
+    pub(crate) fn clear_all(&mut self) {
+        self.clear();
+        self.kept.clear();
     }
 }
 
@@ -121,57 +202,83 @@ pub(crate) fn kind(r: &Reading) -> &'static str {
     }
 }
 
-/// Draws `m`'s picks and readings over the model shown in `r`, drawn by `camera` into a picture
-/// `size` pixels big. Where each reading's label is, for dragging it.
-pub(crate) fn paint(painter: &egui::Painter, r: Rect, size: [u32; 2], camera: &Camera, m: &Measure, units: Units) -> Vec<(usize, Rect)> {
+/// Where a reading's label sits by default, from the point it measures: beside it, the readings
+/// of one measurement one under another.
+pub(crate) fn default_offset(k: usize) -> egui::Vec2 {
+    vec2(8.0, -8.0 + 24.0 * k as f32)
+}
+
+/// The labels drawn: each one's card, and the × that deletes it (shown on the one hovered).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Labels {
+    pub(crate) cards: Vec<(usize, Rect)>,
+    pub(crate) delete: Option<(usize, Rect)>,
+}
+
+/// Draws every measurement in `m` (picks and readings) over the model shown in `r`, drawn by
+/// `camera` into a picture `size` pixels big; label `hovered` outlined with its ×; without
+/// `with_kept`, only the measurement being made. Where each label is, for dragging and deleting it.
+pub(crate) fn paint(painter: &egui::Painter, r: Rect, size: [u32; 2], camera: &Camera, m: &Measure, units: Units, hovered: Option<usize>, with_kept: bool) -> Labels {
     let to_screen = |p: [f64; 3]| -> Option<Pos2> {
         let [x, y] = camera.project(p, size[0], size[1])?;
         let (w, h) = (f64::from(size[0].max(1)), f64::from(size[1].max(1)));
         Some(pos2(r.left() + (x / w) as f32 * r.width(), r.top() + (y / h) as f32 * r.height()))
     };
     let stroke = Stroke::new(2.0, INK);
-    // Picked edges, along their length.
-    for path in &m.edges {
-        let points: Vec<Pos2> = path.iter().filter_map(|&p| to_screen(p)).collect();
-        if points.len() >= 2 {
-            painter.add(egui::Shape::line(points, Stroke::new(3.0, INK)));
+    let mut out = Labels::default();
+    // Dimensioning shows only the measurement being made: the labels counted on past the others.
+    let skip = if with_kept { 0 } else { m.kept.len() };
+    let mut g: usize = m.kept.iter().take(skip).map(|k| k.readings.len()).sum();
+    for set in m.all().skip(skip) {
+        // Picked edges, along their length.
+        for path in &set.edges {
+            let points: Vec<Pos2> = path.iter().filter_map(|&p| to_screen(p)).collect();
+            if points.len() >= 2 {
+                painter.add(egui::Shape::line(points, Stroke::new(3.0, INK)));
+            }
+        }
+        for p in &set.picks {
+            if let Some(at) = to_screen(p.pick.point) {
+                painter.circle(at, 4.0, Color32::WHITE, stroke);
+            }
+        }
+        for (k, reading) in set.readings.iter().enumerate() {
+            let (from, to, label_at) = match *reading {
+                Reading::Diameter { centre, at, .. } | Reading::Radius { centre, at, .. } => (Some(centre), Some(at), at),
+                Reading::Distance { from, to, .. } => (Some(from), Some(to), [0, 1, 2].map(|k| (from[k] + to[k]) / 2.0)),
+                Reading::Angle { at, .. } | Reading::ArcLength { at, .. } => (None, None, at),
+            };
+            if let (Some(a), Some(b)) = (from.and_then(to_screen), to.and_then(to_screen)) {
+                painter.line_segment([a, b], stroke);
+                painter.circle_filled(a, 2.5, INK);
+                painter.circle_filled(b, 2.5, INK);
+            }
+            if let Some(at) = to_screen(label_at) {
+                // Beside the point, one under another, until dragged away: then a leader with an
+                // arrow points back at what it measures.
+                let moved = set.moved.get(k).copied().flatten();
+                let offset = moved.unwrap_or(default_offset(k));
+                let hover = hovered == Some(g);
+                let (card, x) = label(painter, r, at + offset, &text(reading, units), moved.map(|_| at), hover);
+                out.cards.push((g, card));
+                if let Some(x) = x {
+                    out.delete = Some((g, x));
+                }
+            }
+            g += 1;
         }
     }
-    for p in &m.picks {
-        if let Some(at) = to_screen(p.pick.point) {
-            painter.circle(at, 4.0, Color32::WHITE, stroke);
-        }
-    }
-    let mut hits = Vec::new();
-    for (k, reading) in m.readings.iter().enumerate() {
-        let (from, to, label_at) = match *reading {
-            Reading::Diameter { centre, at, .. } | Reading::Radius { centre, at, .. } => (Some(centre), Some(at), at),
-            Reading::Distance { from, to, .. } => (Some(from), Some(to), [0, 1, 2].map(|k| (from[k] + to[k]) / 2.0)),
-            Reading::Angle { at, .. } | Reading::ArcLength { at, .. } => (None, None, at),
-        };
-        if let (Some(a), Some(b)) = (from.and_then(to_screen), to.and_then(to_screen)) {
-            painter.line_segment([a, b], stroke);
-            painter.circle_filled(a, 2.5, INK);
-            painter.circle_filled(b, 2.5, INK);
-        }
-        if let Some(at) = to_screen(label_at) {
-            // Beside the point, one under another, until dragged away: then a leader with an
-            // arrow points back at what it measures.
-            let moved = m.moved.get(k).copied().flatten();
-            let offset = moved.unwrap_or(vec2(8.0, -8.0 + 24.0 * k as f32));
-            let card = label(painter, r, at + offset, &text(reading, units), moved.map(|_| at));
-            hits.push((k, card));
-        }
-    }
-    hits
+    out
 }
 
 /// A reading's value in a small card at `at`, kept inside the view `area` (moved in from an
 /// edge it would run past), with a leader from the card to `points_to` when it has been moved
-/// away. The card.
-fn label(painter: &egui::Painter, area: Rect, at: Pos2, text: &str, points_to: Option<Pos2>) -> Rect {
+/// away. Hovered, it is outlined and has a × at its end that deletes it. The card (× included)
+/// and the ×.
+fn label(painter: &egui::Painter, area: Rect, at: Pos2, text: &str, points_to: Option<Pos2>, hovered: bool) -> (Rect, Option<Rect>) {
     let galley = painter.layout_no_wrap(text.to_owned(), crate::theme::semibold(12.0), Color32::WHITE);
-    let size = galley.size();
+    let x_side = if hovered { 18.0 } else { 0.0 };
+    let size = galley.size() + vec2(x_side, 0.0);
     let inner = area.shrink(4.0);
     let x = at.x.min(inner.right() - size.x).max(inner.left());
     let y = at.y.min(inner.bottom() - size.y).max(inner.top());
@@ -191,7 +298,18 @@ fn label(painter: &egui::Painter, area: Rect, at: Pos2, text: &str, points_to: O
     }
     painter.rect_filled(card, CornerRadius::same(3), INK);
     painter.galley(at, galley, Color32::WHITE);
-    card
+    if !hovered {
+        return (card, None);
+    }
+    painter.rect_stroke(card.expand(1.0), CornerRadius::same(4), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
+    painter.rect_stroke(card.expand(3.0), CornerRadius::same(5), Stroke::new(1.0, INK), egui::StrokeKind::Outside);
+    let cross = Rect::from_center_size(pos2(card.right() - 11.0, card.center().y), vec2(16.0, 16.0));
+    painter.rect_filled(cross, CornerRadius::same(3), Color32::from_black_alpha(70));
+    let c = cross.center();
+    let line = Stroke::new(1.8, Color32::WHITE);
+    painter.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], line);
+    painter.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], line);
+    (card, Some(cross))
 }
 
 /// The Measure and Dimension switches, what each shown model's measurement reads (with Keep,
@@ -215,7 +333,7 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
         return;
     }
     let (was, was_dimensioning, was_noting) = (view.measuring, view.dimensioning, view.noting);
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         ui.add(crate::icons::image("ruler", 16.0, t.icon));
         ui.add(crate::widgets::checkbox(&mut view.measuring, egui::RichText::new(tl!("Measure")).font(crate::theme::medium(13.0))));
         ui.add_space(12.0);
@@ -225,6 +343,7 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
         ui.add(crate::widgets::checkbox(&mut view.noting, egui::RichText::new(tl!("Note")).font(crate::theme::medium(13.0))))
             .on_hover_text(tl!("Write notes on the selected part, saved in the PDF"));
     });
+    super::tour::mark(ui, super::tour::Spot::Measure, row.response.rect);
     // Noting and measuring take turns: a click either adds a note or measures.
     if view.noting && !was_noting {
         view.measuring = false;
@@ -247,12 +366,6 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
     if !view.measuring {
         view.dimensioning = false;
     }
-    if view.measuring && !was {
-        // A fresh start: what was measured before is no longer shown.
-        for m in view.models.values_mut() {
-            m.measure.clear();
-        }
-    }
     if view.measuring {
         let mut any = false;
         let mut edit = None;
@@ -267,7 +380,9 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
                 any = true;
                 ui.label(egui::RichText::new(tl!("Click a part, in the picture or the tree, to dimension it.")).color(t.text_muted));
             }
-            if !m.measure.picks.is_empty() {
+            // Dimensioning, the measurement being made is listed with Keep; else every
+            // measurement is, under Measurements on the model.
+            if !m.measure.picks.is_empty() && (keeping || m.measure.readings.is_empty()) {
                 any = true;
                 let mut keep = None;
                 for (k, r) in m.measure.readings.iter().enumerate() {
@@ -290,7 +405,7 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
                     ui.label(egui::RichText::new(what).font(crate::theme::medium(13.0)));
                     ui.label(egui::RichText::new(tl!("Click a second face to measure between them.")).color(t.text_muted));
                 }
-                if ui.button(if keeping { tl!("Drop") } else { tl!("Clear") }).clicked() {
+                if keeping && ui.button(tl!("Drop")).clicked() {
                     m.measure.clear();
                 }
                 if let (Some(k), Some(frame), Some(camera), Some(active)) = (keep, frame, m.camera, m.active)
@@ -305,6 +420,10 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
                     m.dim_picked = m.layers.get(active).and_then(|l| l.dims.len().checked_sub(1));
                     m.measure.clear();
                 }
+            }
+            if !view.dimensioning && m.measure.count() > 0 {
+                any = true;
+                kept_controls(ui, t, &mut m.measure, units);
             }
             if keeping {
                 any = true;
@@ -340,6 +459,34 @@ pub(crate) fn measure_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, info
     }
     ui.add_space(4.0);
     ui.separator();
+}
+
+/// Every measurement on the model, each with a × that deletes it, and Delete all: they stay
+/// until deleted here or by hovering a label on the model and pressing Delete.
+fn kept_controls(ui: &mut egui::Ui, t: &crate::theme::Tokens, measure: &mut Measure, units: Units) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(tl!("Measurements on the model")).font(crate::theme::semibold(13.0)));
+    let texts: Vec<String> = measure.all().flat_map(|m| m.readings.iter().map(|r| text(r, units))).collect();
+    let mut delete = None;
+    for (g, text) in texts.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(text).font(crate::theme::medium(13.0)));
+            if crate::icons::button(ui, "x", 20.0, false, tl!("Delete this measurement")).clicked() {
+                delete = Some(g);
+            }
+        });
+    }
+    if let Some(g) = delete {
+        measure.remove(g);
+    }
+    ui.label(
+        egui::RichText::new(tl!("They stay until you delete them: point at one on the model and press Delete, or click its ×."))
+            .color(t.text_muted)
+            .font(crate::theme::regular(12.0)),
+    );
+    if texts.len() > 1 && ui.button(tl!("Delete all")).clicked() {
+        measure.clear_all();
+    }
 }
 
 /// The notes layer being worked on: the note being written, its notes (one picked to change its
@@ -562,5 +709,51 @@ mod tests {
         let r = Reading::Distance { value: 2.1, from: [0.0; 3], to: [0.0; 3], exact: false };
         assert_eq!(text(&r, inch), "≈ 2.100 in (53.34 mm)");
         assert_eq!(text(&Reading::Diameter { value: 0.5, centre: [0.0; 3], at: [0.0; 3] }, inch), "Ø 0.500 in (12.70 mm)");
+    }
+
+    fn dia(value: f64) -> Reading {
+        Reading::Diameter { value, centre: [0.0; 3], at: [0.0; 3] }
+    }
+
+    fn values(m: &Measure) -> Vec<f64> {
+        m.all()
+            .flat_map(|s| s.readings.iter().map(|r| match *r {
+                Reading::Diameter { value, .. } => value,
+                _ => -1.0,
+            }))
+            .collect()
+    }
+
+    #[test]
+    fn measurements_stay_until_each_is_deleted() {
+        let mut m = Measure::default();
+        // A first measurement of two readings, finished, then a second being made.
+        m.readings = vec![dia(1.0), dia(2.0)];
+        m.moved = vec![None, None];
+        m.finish();
+        assert!(m.readings.is_empty() && m.kept.len() == 1, "the first stays on the model");
+        m.readings = vec![dia(3.0)];
+        m.moved = vec![None];
+        assert_eq!(values(&m), [1.0, 2.0, 3.0]);
+        assert_eq!(m.count(), 3);
+        // Label 1 (the first measurement's second reading) dragged, then deleted.
+        let (slot, k) = m.moved_mut(1).unwrap();
+        assert_eq!(k, 1);
+        *slot = Some(vec2(5.0, 5.0));
+        m.remove(1);
+        assert_eq!(values(&m), [1.0, 3.0]);
+        // Its last reading deleted, the first measurement goes.
+        m.remove(0);
+        assert!(m.kept.is_empty());
+        assert_eq!(values(&m), [3.0]);
+        // A finish with nothing read keeps nothing.
+        m.clear();
+        m.finish();
+        assert!(m.kept.is_empty());
+        m.readings = vec![dia(4.0)];
+        m.finish();
+        m.readings = vec![dia(5.0)];
+        m.clear_all();
+        assert_eq!(m.count(), 0);
     }
 }

@@ -46,6 +46,11 @@ impl PdfCraftApp {
                 self.right = Some(RightPanel::Model3d);
             }
         }
+        // A document with a 3D model opens with the tools pane folded away, so the model has the
+        // room; View > Tools pane or All tools brings it back.
+        if self.active == Some(index) && self.session.get(self.views[index].id).is_some_and(|d| !d.info.annots_3d.is_empty()) {
+            self.left_open = false;
+        }
         let view = &mut self.views[index];
         if !self.always_default_view {
             match v.layout {

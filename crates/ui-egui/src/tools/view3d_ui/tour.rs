@@ -1,7 +1,7 @@
 //! "How to use" balloons: a short tour of the 3D model's controls, each balloon pointing at the
 //! real thing (the model, the Model Tree, Section view, Explode, the Mates folder) with a picture
-//! of the mouse button to use. It opens by itself the first time a model is shown, and again
-//! from the "How to use" button at the top of the Model Tree.
+//! of the mouse button to use. It opens from the "How to use" button at the top of the Model Tree
+//! and the Help card's "Show me around".
 
 use egui::{Align2, Color32, CornerRadius, Id, LayerId, Order, Rect, Shape, Stroke, pos2, vec2};
 
@@ -18,11 +18,12 @@ pub(crate) enum Spot {
     Explode,
     Mates,
     Help,
+    Measure,
 }
 
 /// The mouse picture on a balloon: which button is used.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mouse {
+pub(crate) enum Mouse {
     None,
     Left,
     Wheel,
@@ -99,16 +100,10 @@ const STEPS: [Step; 9] = [
 #[derive(Default)]
 pub(crate) struct Tour {
     step: Option<usize>,
-    /// Checked once per document whether it should open by itself.
-    asked: bool,
 }
 
 fn spot_id(spot: Spot) -> Id {
-    Id::new(("view3d-tour-spot", spot))
-}
-
-fn seen_id() -> Id {
-    Id::new("view3d-tour-seen")
+    Id::unique(("view3d-tour-spot", spot))
 }
 
 /// Records where `spot` was drawn this frame, for its balloon.
@@ -118,7 +113,7 @@ pub(crate) fn mark(ui: &egui::Ui, spot: Spot, rect: Rect) {
 }
 
 /// Where `spot` was drawn this frame or the one before.
-fn spot_rect(ctx: &egui::Context, spot: Spot) -> Option<Rect> {
+pub(crate) fn spot_rect(ctx: &egui::Context, spot: Spot) -> Option<Rect> {
     let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<(Rect, u64)>(spot_id(spot))).filter(|(_, at)| at.saturating_add(1) >= pass).map(|(r, _)| r)
 }
@@ -127,6 +122,11 @@ fn spot_rect(ctx: &egui::Context, spot: Spot) -> Option<Rect> {
 fn steps(view: &View3d) -> Vec<usize> {
     let mates = view.models.values().any(|m| m.mates.mates.is_some());
     (0..STEPS.len()).filter(|&k| mates || !(STEPS[k].spot == Spot::Mates || STEPS[k].mouse == Mouse::Right)).collect()
+}
+
+/// Starts the tour from its first tip.
+pub(crate) fn start(view: &mut View3d) {
+    view.tour.step = steps(view).first().copied();
 }
 
 /// The "How to use" button, at the top of the Model Tree.
@@ -150,16 +150,10 @@ pub(crate) fn help_controls(ui: &mut egui::Ui, t: &Tokens, view: &mut View3d) {
     ui.separator();
 }
 
-/// Opens the tour the first time a model is shown, and draws the balloon showing.
+/// Draws the tour balloon showing. The tour starts only from "Show me around" (the Help card
+/// and the panel's How to use), since the Help card is always there.
 pub(crate) fn show(ctx: &egui::Context, t: &Tokens, view: &mut View3d) {
     let model = view.models.values().filter(|m| matches!(m.load, Load::Ready(_))).find_map(|m| m.screen);
-    if !view.tour.asked && model.is_some() {
-        view.tour.asked = true;
-        let seen = ctx.data_mut(|d| d.get_persisted::<bool>(seen_id())).unwrap_or(false);
-        if !seen {
-            view.tour.step = steps(view).first().copied();
-        }
-    }
     let Some(k) = view.tour.step else { return };
     let list = steps(view);
     let Some(at) = list.iter().position(|&s| s == k) else {
@@ -180,7 +174,7 @@ pub(crate) fn show(ctx: &egui::Context, t: &Tokens, view: &mut View3d) {
     let screen = ctx.content_rect();
     let width = 300.0;
     // The balloon's size, as last drawn.
-    let size = ctx.memory(|m| m.area_rect(Id::new("view3d-tour"))).map_or(vec2(width + 30.0, 170.0), |r| r.size());
+    let size = ctx.memory(|m| m.area_rect(Id::unique("view3d-tour"))).map_or(vec2(width + 30.0, 170.0), |r| r.size());
     let (pivot, pos, tip) = match (step.spot, target) {
         // Off the model, so the press the tip asks for isn't on the balloon: above it, else
         // below; with no room (a model filling the view), in its top-left corner, not over the
@@ -204,7 +198,7 @@ pub(crate) fn show(ctx: &egui::Context, t: &Tokens, view: &mut View3d) {
     };
     let mut next = None;
     let mut close = false;
-    let area = egui::Area::new(Id::new("view3d-tour")).order(Order::Foreground).pivot(pivot).fixed_pos(pos).constrain(true).show(ctx, |ui| {
+    let area = egui::Area::new(Id::unique("view3d-tour")).order(Order::Foreground).pivot(pivot).fixed_pos(pos).constrain(true).show(ctx, |ui| {
         egui::Frame::new()
             .fill(t.card)
             .stroke(Stroke::new(1.5, t.accent))
@@ -253,7 +247,7 @@ pub(crate) fn show(ctx: &egui::Context, t: &Tokens, view: &mut View3d) {
     });
     let balloon = area.response.rect;
     // What the balloon points at: outlined, with a pointer from the balloon's side to it.
-    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("view3d-tour-pointer")));
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("view3d-tour-pointer")));
     if let Some(r) = target {
         painter.rect_stroke(r.expand(3.0), CornerRadius::same(6), Stroke::new(2.5, t.accent), egui::StrokeKind::Outside);
         if let Some(tip) = tip {
@@ -274,14 +268,13 @@ pub(crate) fn show(ctx: &egui::Context, t: &Tokens, view: &mut View3d) {
 }
 
 /// The tour closed: it doesn't open by itself again.
-fn finish(ctx: &egui::Context, view: &mut View3d) {
+fn finish(_ctx: &egui::Context, view: &mut View3d) {
     view.tour.step = None;
-    ctx.data_mut(|d| d.insert_persisted(seen_id(), true));
 }
 
 /// A mouse seen from above in `r`, the button to use filled in the accent colour, with "Shift +"
 /// beside it when Shift is held.
-fn paint_mouse(painter: &egui::Painter, r: Rect, mouse: Mouse, t: &Tokens) {
+pub(crate) fn paint_mouse(painter: &egui::Painter, r: Rect, mouse: Mouse, t: &Tokens) {
     let shift = mouse == Mouse::ShiftLeft;
     let body = if shift {
         Rect::from_min_size(pos2(r.right() - 34.0, r.top() + 4.0), vec2(32.0, 50.0))

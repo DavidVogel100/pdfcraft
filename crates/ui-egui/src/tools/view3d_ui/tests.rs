@@ -54,6 +54,9 @@ fn shown() -> (Harness, egui::Pos2) {
         h.run_steps(2);
         let v = &h.state().views[0];
         if let (Some(r), Some(_)) = (v.page_screen_rect(0), v.view3d.camera(0, 0)) {
+            // The Help card folded to its bar, off the model the tests click on.
+            super::help::set_open(&h.ctx, false);
+            h.run_steps(2);
             return (h, r.center());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -178,6 +181,7 @@ fn a_drag_turns_the_model_a_shift_drag_moves_it_and_a_double_click_goes_back() {
 fn a_document_with_a_model_opens_on_its_model_tree() {
     let (mut h, _) = shown();
     assert_eq!(h.state().right, Some(crate::RightPanel::Model3d));
+    assert!(!h.state().left_open, "the tools pane starts folded away");
     h.run_steps(2);
     use egui_kittest::kittest::Queryable as _;
     h.get_by_label("This model has no named parts.");
@@ -210,7 +214,33 @@ fn measure_clicks_pick_faces_and_measure_between_them() {
         "{readings:?}"
     );
     click(&mut h, at);
-    assert_eq!(picks(&h), 1, "a third click starts again");
+    assert_eq!(picks(&h), 1, "a third click starts a new measurement");
+    let kept = |h: &Harness| h.state().views[0].view3d.models.get(&(0, 0)).unwrap().measure.kept.len();
+    assert_eq!(kept(&h), 1, "the first measurement stays on the model");
+    // Pointed at, its label shows a ×; Delete deletes it.
+    let card = |h: &Harness, g: usize| {
+        h.state().views[0].view3d.models.get(&(0, 0)).unwrap().label_hits.iter().find(|(k, _)| *k == g).map(|(_, r)| r.center())
+    };
+    let label = card(&h, 0).expect("the kept measurement's label");
+    h.event(egui::Event::PointerMoved(label));
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].view3d.models.get(&(0, 0)).unwrap().label_hover, Some(0));
+    assert!(h.state().views[0].view3d.models.get(&(0, 0)).unwrap().label_delete.is_some(), "the × shows");
+    h.event(egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(kept(&h), 0, "Delete deleted it");
+    // Another kept, then deleted by its ×.
+    click(&mut h, at + egui::vec2(6.0, 4.0));
+    // Beside the model: the view's corner, off the triangle.
+    let corner = h.state().views[0].view3d.models.get(&(0, 0)).unwrap().screen.unwrap().left_bottom() + egui::vec2(4.0, -4.0);
+    click(&mut h, corner);
+    assert_eq!(kept(&h), 1, "a click beside the model finishes the measurement");
+    let label = card(&h, 0).expect("its label");
+    h.event(egui::Event::PointerMoved(label));
+    h.run_steps(3);
+    let (_, x) = h.state().views[0].view3d.models.get(&(0, 0)).unwrap().label_delete.expect("the ×");
+    click(&mut h, x.center());
+    assert_eq!(kept(&h), 0, "its × deleted it");
 }
 
 /// With Measure on, a click just beside an edge line picks the edge: the triangle's side reads
@@ -1198,7 +1228,7 @@ fn view3d_mates() {
     std::fs::write(out.join("with-mates.pdf"), saved.as_slice()).unwrap();
 }
 
-/// The "How to use" balloons open by themselves on the first model, Next and Back step through
+/// The "How to use" balloons wait for the button (the Help card is always there), Next and Back step through
 /// them (pointer clicks, as a user's), Esc closes them, and "How to use" opens them again.
 #[test]
 fn the_how_to_use_balloons_step_through_and_open_again() {
@@ -1209,6 +1239,8 @@ fn the_how_to_use_balloons_step_through_and_open_again() {
         let at = h.get_by_label(label).rect().center();
         click(h, at);
     };
+    assert!(h.query_by_label("Tip 1 of 7").is_none(), "they do not open by themselves");
+    press(&mut h, "How to use");
     h.get_by_label("Turn the model");
     h.get_by_label("Tip 1 of 7");
     press(&mut h, "Next");
@@ -1231,3 +1263,32 @@ fn the_how_to_use_balloons_step_through_and_open_again() {
     assert!(h.query_by_label("See this again").is_none());
 }
 
+
+/// The Help card is there while a model is shown: a topic button shows that topic, and on
+/// Measure, Start measuring turns Measure on. Pictures into `VIEW3D_OUT` when it is set.
+#[test]
+fn the_help_card_shows_each_topic_and_starts_measuring() {
+    use egui_kittest::kittest::Queryable as _;
+    let (mut h, _) = shown();
+    super::help::set_open(&h.ctx, true);
+    h.run_steps(5);
+    let out = std::env::var_os("VIEW3D_OUT").map(std::path::PathBuf::from);
+    let shot = |h: &mut Harness, name: &str| {
+        if let Some(out) = &out {
+            std::fs::create_dir_all(out).unwrap();
+            h.render().unwrap().save(out.join(name)).unwrap();
+        }
+    };
+    h.get_by_label("Show me around");
+    h.get_by_label("Look inside").click();
+    h.run_steps(30);
+    assert_eq!(h.state().views[0].view3d.help.topic, super::help::Topic::Inside);
+    shot(&mut h, "help-inside.png");
+    h.state_mut().views[0].view3d.help.topic = super::help::Topic::Measure;
+    h.run_steps(30);
+    shot(&mut h, "help-measure.png");
+    h.get_by_label("Start measuring").click();
+    h.run_steps(10);
+    assert!(h.state().views[0].view3d.measuring, "Start measuring turned Measure on");
+    shot(&mut h, "help-measuring.png");
+}

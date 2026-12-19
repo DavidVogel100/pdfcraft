@@ -3315,6 +3315,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // Pinch / ctrl+scroll zoom, anchored on the current page.
     // The wheel over a 3D model zooms the model, not the pages.
     crate::view3d_ui::take_wheel(ui, &mut view.view3d);
+    // The 3D model's Help card, over the pages wherever it was dragged.
+    crate::view3d_ui::help_card(ui.ctx(), avail, &mut view.view3d);
     let zoom_delta = crate::motion::zoom_delta(ui.ctx());
     // Exclude the previous frame's scrollbar tracks from gesture activation.
     let navigation_rect = if view.viewport_screen.is_positive() { avail.intersect(view.viewport_screen) } else { avail };

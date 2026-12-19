@@ -28,10 +28,12 @@ mod solver;
 mod standard;
 #[cfg(test)]
 mod tests;
+mod help;
 mod tour;
 mod tree;
 
 pub(crate) use measure::measure_controls;
+pub(crate) use help::show as help_card;
 pub(crate) use tour::{help_controls, show as tour_show};
 use scene::Scene;
 pub(crate) use tree::{explode_controls, file_controls, section_controls, tree_panel};
@@ -84,6 +86,8 @@ pub(crate) struct View3d {
     right_drag: Option<(usize, usize)>,
     /// The "How to use" balloons.
     tour: tour::Tour,
+    /// The Help card.
+    help: help::Help,
     /// A file made from a model (its name and bytes), for the app to save.
     /// Or why it could not be made.
     export: Option<Result<(String, Vec<u8>), String>>,
@@ -232,6 +236,9 @@ struct Model {
     /// Where the measurement's labels were drawn last frame (screen), and the one being dragged.
     label_hits: Vec<(usize, Rect)>,
     label_drag: Option<usize>,
+    /// The measurement label under the pointer, which Delete or its × deletes, and that ×.
+    label_hover: Option<usize>,
+    label_delete: Option<(usize, Rect)>,
     /// The node dimensioning last followed, and the part whose new layer to make active.
     dims_node: Option<usize>,
     want_part: Option<(String, pdfcraft_engine::LayerKind3d)>,
@@ -542,10 +549,10 @@ pub(crate) fn page_input(
     {
         m.label_drag = Some(k);
     }
-    if let Some(k) = m.label_drag {
+    if let Some(g) = m.label_drag {
         let d = resp.drag_delta();
-        if let Some(slot) = m.measure.moved.get_mut(k) {
-            let start = slot.unwrap_or(egui::vec2(8.0, -8.0 + 24.0 * k as f32));
+        if let Some((slot, k)) = m.measure.moved_mut(g) {
+            let start = slot.unwrap_or(measure::default_offset(k));
             *slot = Some(start + d);
         }
         if !resp.dragged() || resp.drag_stopped() {
@@ -553,6 +560,16 @@ pub(crate) fn page_input(
         }
         cursor.claim(Layer::Drag, egui::CursorIcon::Move);
         ui.ctx().request_repaint();
+        return true;
+    }
+    // A click on the × of the label pointed at deletes that measurement.
+    if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+        && let Some((g, _)) = m.label_delete.filter(|(_, r)| r.contains(p))
+    {
+        m.measure.remove(g);
+        m.label_hover = None;
+        m.label_delete = None;
         return true;
     }
     if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| m.label_hits.iter().any(|(_, r)| r.contains(p))) {
@@ -658,11 +675,17 @@ pub(crate) fn page_input(
             None
         };
         if measuring {
-            // A click beside the model starts the measurement again.
+            // Measuring, each measurement stays on the model until deleted; dimensioning, the
+            // one made is kept with Keep or dropped by the next.
+            if view.dimensioning && m.measure.picks.len() >= 2 {
+                m.measure.clear();
+            }
+            // A click beside the model starts a new measurement.
             match (edge, under) {
                 (Some((edge, point)), _) => m.measure.pick_edge(&edge, point),
                 (None, Some((mesh, Some(point)))) => m.measure.pick(&scene.meshes, mesh, point),
-                _ => m.measure.clear(),
+                _ if view.dimensioning => m.measure.clear(),
+                _ => m.measure.finish(),
             }
         } else {
             let node = under.and_then(|(k, _)| scene.mesh_nodes.get(k).copied().flatten());
@@ -766,11 +789,13 @@ pub(crate) struct OnPage<'a> {
     pub(crate) doc: &'a pdfcraft_engine::Document,
     /// The page's colour, which the outlines' colours follow.
     pub(crate) paper: Color32,
+    /// This frame's keys as the pages see them: Delete on a measurement pointed at.
+    pub(crate) keys: crate::page_keys::PageKeys,
 }
 
 /// Draws the page's models: the model where it is read, else its outline and what is happening.
 pub(crate) fn paint(ui: &egui::Ui, on: &OnPage<'_>, view: &mut View3d, pointer: Option<Pos2>) {
-    let OnPage { xf, info, page, doc, paper } = *on;
+    let OnPage { xf, info, page, doc, paper, keys } = *on;
     let ctx = ui.ctx();
     // A model's box can reach past the crop box: nothing is drawn off the page.
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(xf.rect));
@@ -816,6 +841,8 @@ pub(crate) fn paint(ui: &egui::Ui, on: &OnPage<'_>, view: &mut View3d, pointer: 
             dim_hits: Vec::new(),
             label_hits: Vec::new(),
             label_drag: None,
+            label_hover: None,
+            label_delete: None,
             part_drag: None,
             dims_node: None,
             want_part: None,
@@ -953,6 +980,17 @@ pub(crate) fn paint(ui: &egui::Ui, on: &OnPage<'_>, view: &mut View3d, pointer: 
         if let Some(t) = &m.texture {
             painter.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
+        // The measurement label pointed at (where they were last drawn): outlined with a ×, and
+        // Delete deletes it.
+        m.label_hover = pointer.and_then(|p| m.label_hits.iter().rev().find(|(_, c)| c.contains(p)).map(|&(g, _)| g));
+        if let Some(g) = m.label_hover
+            && !ctx.egui_wants_keyboard_input()
+            && (keys.take(ctx, egui::Key::Delete) || keys.take(ctx, egui::Key::Backspace))
+        {
+            m.measure.remove(g);
+            m.label_hover = None;
+            ctx.request_repaint();
+        }
         paint_overlays(&painter, r, m, &scene, (view.dimensioning, view.noting));
         // While a drag is on, say which it does: the system draws the same cursor for both on
         // Windows, so the frame and a corner label show it.
@@ -1053,7 +1091,9 @@ fn paint_overlays(painter: &egui::Painter, r: Rect, m: &mut Model, scene: &Scene
                 }
             }
         }
-        m.label_hits = measure::paint(painter, r, drawn_size, &drawn_with, &m.measure, units);
+        let labels = measure::paint(painter, r, drawn_size, &drawn_with, &m.measure, units, m.label_hover, !dimensioning);
+        m.label_hits = labels.cards;
+        m.label_delete = labels.delete;
         // The mate picked in the Mates list.
         if let (Some(all), Some(k)) = (m.mates.mates.as_ref(), m.mates.picked)
             && let Some(mate) = all.mates.get(k)
