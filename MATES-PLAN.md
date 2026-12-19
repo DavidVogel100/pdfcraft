@@ -123,3 +123,23 @@ circle, plane, cylinder, sphere, cone or other. Values are mm or degrees.
 
 Matching to the PDF: component names (`Pusher-1`, `Sub-1/Part-1`) are compared
 with PRC part names; a part the viewer cannot match is listed, not guessed.
+
+## Help card and measurements that stay (agreed 18 Dec 2026)
+
+David's client could not remember which button does what, and lost each
+measurement when he started the next one. Agreed and built (3c9ae2bf8):
+
+- An always-there Help card over the pages while a model is shown: dragged
+  anywhere, folds to its title bar, has no close button. Topic buttons (Turn,
+  Zoom, Slide, Move a part, Measure, Look inside, Take apart, Start over), each
+  with a small moving picture (the mouse button to use beside a drawn model) and
+  numbered steps. The panel control the topic uses pulses. Measure ticks its
+  steps as they are done and has Start measuring. "Show me around" starts the
+  tip tour, which no longer opens by itself.
+- Measurements stay until deleted: point at a label and press Delete, or click
+  its ×; the Measure panel lists them, with Delete all. Dimensioning keeps its
+  one-at-a-time behaviour.
+- A document with a 3D model opens with the tools pane closed.
+
+Still open: the pictures are drawn animations, not clips of the real screen;
+see what the client gets stuck on next and add it to the card.
